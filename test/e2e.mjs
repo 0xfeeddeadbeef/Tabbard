@@ -87,12 +87,12 @@ await report();
 process.exitCode = results.length > 0 && results.every((result) => result.ok !== false) ? 0 : 1;
 
 async function runTests() {
-    const extensionId = await instance.installExtension(EXTENSION_DIR);
+    const extension = await instance.installExtension(EXTENSION_DIR);
     let extensionBase;
     if (args.browser === 'chrome') {
-        extensionBase = `chrome-extension://${extensionId}/`;
+        extensionBase = `chrome-extension://${extension.id}/`;
     } else {
-        assert.equal(extensionId, GECKO_ID, 'Firefox installed the extension under an unexpected ID.');
+        assert.equal(extension.id, GECKO_ID, 'Firefox installed the extension under an unexpected ID.');
         extensionBase = `moz-extension://${FIREFOX_EXTENSION_UUID}/`;
     }
 
@@ -233,8 +233,6 @@ async function runTests() {
 
     if (args.browser === 'chrome') {
         await check('Toolbar button click copies the tabs', async () => {
-            const extension = (await instance.extensions()).get(extensionId);
-            assert.ok(extension, 'Puppeteer does not list the extension.');
             await writeClipboard(SENTINEL);
             await extension.triggerAction(optionsPage);
             const text = await waitForClipboardChange();
