@@ -331,7 +331,7 @@ async function runTests() {
         });
     }
 
-    await check('"Do not copy site titles" option', async () => {
+    await check('"Copy URLs only" option', async () => {
         await setOption('#dontcopytitles', 'dontCopyTitles', true);
         try {
             const { text } = await copy();
@@ -341,7 +341,7 @@ async function runTests() {
         }
     });
 
-    await check('"Copy only currently focused window tabs" option', async () => {
+    await check('"Current window only" option', async () => {
         await setOption('#copyonlycurrentwindow', 'copyOnlyCurrentWindow', true);
         try {
             const { text } = await copy();

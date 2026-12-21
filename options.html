@@ -7,11 +7,76 @@
         :root {
             color-scheme: light dark;
             font-family: system-ui, sans-serif;
+            --accent: #265fc5;
+            --muted: #596271;
+            --divider: #e2e5eb;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                background: #1b1c1f;
+                color: #f0f1f4;
+                --accent: #9bbfff;
+                --muted: #b1b6c0;
+                --divider: #36383e;
+            }
+        }
+
+        body {
+            box-sizing: border-box;
+            width: 448px;
+            max-width: 100%;
+            margin: 0;
+            padding: 4px 20px;
+            font-size: 14px;
+            line-height: 1.45;
+            overflow-wrap: anywhere;
         }
 
         label {
+            display: grid;
+            grid-template-columns: auto 1fr auto;
+            align-items: center;
+            gap: 14px;
+            padding: 16px 0;
+            font-size: 15px;
+            font-weight: 600;
+        }
+
+        label + label {
+            border-top: 1px solid var(--divider);
+        }
+
+        label:has(:enabled), input:enabled {
+            cursor: pointer;
+        }
+
+        label svg {
+            width: 20px;
+            height: 20px;
+            padding: 8px;
+            border-radius: 10px;
+            color: var(--accent);
+            background: color-mix(in srgb, currentColor 11%, transparent);
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.8;
+            stroke-linecap: round;
+        }
+
+        small {
             display: block;
-            margin: 0.5em 0;
+            margin-top: 2px;
+            font-size: 13px;
+            font-weight: 400;
+            color: var(--muted);
+        }
+
+        input {
+            width: 19px;
+            height: 19px;
+            margin: 0;
+            accent-color: var(--accent);
         }
 
         #problem {
@@ -27,7 +92,6 @@
 
         #problem pre {
             white-space: pre-wrap;
-            overflow-wrap: anywhere;
         }
 
         #status {
@@ -44,8 +108,21 @@
 </head>
 <body>
     <!-- The checkboxes stay disabled until options.js has loaded the saved settings. -->
-    <label><input type="checkbox" id="dontcopytitles" disabled> Do not copy site titles</label>
-    <label><input type="checkbox" id="copyonlycurrentwindow" disabled> Copy only currently focused window tabs</label>
+    <label>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10 7 12.5 4.5a5 5 0 0 1 7 7L17 14M14 17l-2.5 2.5a5 5 0 0 1-7-7L7 10M8.5 15.5l7-7"/>
+        </svg>
+        <span>Copy URLs only<small>One URL per line, without page titles.</small></span>
+        <input type="checkbox" id="dontcopytitles" disabled>
+    </label>
+    <label>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="3"/>
+            <path d="M2 9h20"/>
+        </svg>
+        <span>Current window only<small>Skip tabs in other windows.</small></span>
+        <input type="checkbox" id="copyonlycurrentwindow" disabled>
+    </label>
     <!-- Says when the settings could not be loaded or saved. -->
     <p id="status" role="alert" hidden></p>
 
