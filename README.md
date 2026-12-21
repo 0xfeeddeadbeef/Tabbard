@@ -28,8 +28,8 @@ If copying fails, the toolbar button shows a red **!** badge, and its tooltip po
 
 ## Options
 
-- **Do not copy site titles:** copy one URL per line, without titles.
-- **Copy only currently focused window tabs:** copy the tabs of the window where you clicked, instead of all windows.
+- **Copy URLs only:** copy one URL per line, without titles.
+- **Current window only:** copy the tabs of the window where you clicked, instead of all windows.
 
 ## How Tabbard keeps working when browsers change
 
