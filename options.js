@@ -87,12 +87,17 @@ async function restoreOptions() {
     }
 
     showProblem(stored.lastError);
-    problem.dismiss.addEventListener('click', () => {
-        // background.js reacts to the removal and clears the toolbar button badge.
-        browser.storage.local.remove('lastError').then(() => showStatus(''), (error) => {
+    problem.dismiss.addEventListener('click', async () => {
+        try {
+            const reply = await browser.runtime.sendMessage({ target: 'background', type: 'dismiss-copy-error', id: problem.id });
+            if (!reply?.ok) {
+                throw new Error(reply?.error ?? 'No reply from the background script.');
+            }
+            showStatus('');
+        } catch (error) {
             console.error(error);
             showStatus(`Tabbard could not dismiss the problem. Try again. (${describe(error)})`);
-        });
+        }
     });
 
     // Stay current when another options page changes a setting or a copy fails meanwhile.
@@ -173,6 +178,7 @@ function describe(error) {
  * @param {object | null} lastError - Record saved by background.js.
  */
 function showProblem(lastError) {
+    problem.id = lastError?.id ?? null;
     problem.section.hidden = !lastError;
     if (!lastError) {
         return;

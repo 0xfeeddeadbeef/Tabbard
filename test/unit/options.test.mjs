@@ -183,7 +183,7 @@ describe('Settings that could not be loaded or saved (finding 8)', () => {
         const { world, page } = await openOptions((browser) => {
             browser.storage.lastError = FAILURE;
         });
-        world.fail('options.storage.local.remove', 'The disk is read-only.');
+        world.fail('storage.local.remove', 'The disk is read-only.');
 
         page.click('problem-dismiss');
         await settle();
