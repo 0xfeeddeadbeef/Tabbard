@@ -504,7 +504,9 @@ async function installBrowser(name, channel) {
     if (!platform) {
         throw new Error('Browsers cannot be downloaded for this platform; pass --executable instead.');
     }
-    const buildId = await resolveBuildId(browserType, platform, channel);
+    const buildId = name === 'firefox' && channel === 'beta'
+        ? await firefoxBetaBuildId()
+        : await resolveBuildId(browserType, platform, channel);
     browserBuild = `${name} ${buildId} (${channel})`;
     console.log(`Installing ${browserBuild}…`);
     const installed = await install({
@@ -515,6 +517,22 @@ async function installBrowser(name, channel) {
         cacheDir: process.env.TABBARD_BROWSER_CACHE ?? path.join(homedir(), '.cache', 'tabbard-browsers')
     });
     return installed.executablePath;
+}
+
+// Puppeteer uses FIREFOX_DEVEDITION for Beta too. Developer Edition can ship first,
+// when the corresponding Firefox archive doesn't exist yet.
+async function firefoxBetaBuildId() {
+    const response = await fetch('https://product-details.mozilla.org/1.0/firefox_versions.json', {
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+    });
+    if (!response.ok) {
+        throw new Error(`Could not get Firefox Beta release details: HTTP ${response.status}.`);
+    }
+    const { LATEST_FIREFOX_RELEASED_DEVEL_VERSION: version } = await response.json();
+    if (typeof version !== 'string' || !/^\d+\.\d+b\d+$/.test(version)) {
+        throw new Error(`Unexpected Firefox Beta version from Mozilla: ${version}.`);
+    }
+    return `beta_${version}`;
 }
 
 function launchBrowser(name, executablePath) {

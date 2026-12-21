@@ -632,6 +632,46 @@ describe('A clipboard method that ran out of time does nothing afterwards (findi
 });
 
 describe("Tabbard's helper tab is not copied (finding 4)", () => {
+    test('a Firefox helper still waiting for creation and loading at timeout is not a user blank tab', async () => {
+        const { world, main, other } = createWorld({ kind: 'firefox' });
+        const page = world.openOptionsPage(main.id, { script: false });
+        const blank = { url: 'about:blank', title: 'New Tab', status: 'loading' };
+        world.addTab(main.id, blank);
+        const expected = world.allTabs;
+        const opening = world.hold('tabs.create');
+        const loading = world.hold('page.load');
+        const first = page.copy('helper-tab');
+        await loading.called;
+        assert.equal(main.tabs.at(-1).url, 'about:blank');
+        assert.equal(main.tabs.at(-1).pendingUrl, undefined);
+        expected.push(world.addTab(other.id, blank));
+
+        const second = page.copy();
+        await world.clock.advance(25_000);
+        assert.equal((await first).ok, false);
+        assert.equal((await second).ok, true);
+        assert.deepEqual(texts(world), [textOf(world, expected)]);
+
+        await opening.release();
+        await loading.release();
+        assert.deepEqual(world.allTabs, expected);
+        assert.deepEqual(texts(world), [textOf(world, expected)]);
+    });
+
+    test('a helper that never opened does not claim a blank tab created after timeout', async () => {
+        const { world, main } = createWorld({ kind: 'firefox' });
+        const page = world.openOptionsPage(main.id, { script: false });
+        const opening = world.hold('tabs.create', { before: true });
+        const first = page.copy('helper-tab');
+        await world.clock.advance(25_000);
+        assert.equal((await first).ok, false);
+
+        world.addTab(main.id, { url: 'about:blank', title: 'New Tab', status: 'loading' });
+        await page.copy();
+        assert.equal(world.clipboard.text, textOf(world, world.allTabs));
+        await opening.reject(new Error('The tab could not open.'));
+    });
+
     for (const kind of ['chrome', 'firefox']) {
         for (const currentWindowOnly of [false, true]) {
             test(`a copy during a ${kind} helper tab leaves it out of ${currentWindowOnly ? 'the current window' : 'all windows'}`, async () => {

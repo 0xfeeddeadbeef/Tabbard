@@ -247,6 +247,7 @@ export class FakeBrowser {
             ...properties
         };
         win.tabs.push(tab);
+        this.#background?.events['tabs.onCreated'].fire(structuredClone(tab));
         return tab;
     }
 
@@ -429,7 +430,7 @@ export class FakeBrowser {
         const context = this.#createContext({ name: 'background', url: `${EXTENSION_URL}background.js` });
         context.events = Object.fromEntries([
             'action.onClicked', 'contextMenus.onClicked', 'runtime.onInstalled', 'runtime.onStartup',
-            'tabs.onHighlighted', 'windows.onFocusChanged'
+            'tabs.onCreated', 'tabs.onHighlighted', 'windows.onFocusChanged'
         ].map((name) => [name, new FakeEvent()]));
         this.#background = context;
 
@@ -829,6 +830,7 @@ export class FakeBrowser {
                 getBadgeText: () => call('action.getBadgeText', () => this.action.badgeText)
             },
             tabs: {
+                onCreated: events['tabs.onCreated'],
                 onHighlighted: events['tabs.onHighlighted'],
                 query: (queryInfo) => call('tabs.query', () => structuredClone(queryTabs(queryInfo))),
                 create: ({ url, windowId = this.lastFocusedWindowId }) => call('tabs.create', () => {
