@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Tabbard",
   "short_name": "Tabbard",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Copy Tab URLs to Clipboard",
   "minimum_chrome_version": "121",
   "icons": {

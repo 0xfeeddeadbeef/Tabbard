@@ -24,6 +24,7 @@ SOFTWARE.
 The offscreen document clipboard code is derived from the "cookbook.offscreen-clipboard-write"
 sample, Copyright 2023 Google LLC, licensed under the Apache License, Version 2.0:
 https://github.com/GoogleChrome/chrome-extensions-samples/tree/main/functional-samples/cookbook.offscreen-clipboard-write
+This file has been changed from that sample. THIRD-PARTY-NOTICES.txt has a copy of the license.
 */
 
 'use strict';
@@ -33,31 +34,61 @@ https://github.com/GoogleChrome/chrome-extensions-samples/tree/main/functional-s
 // So it never asks which browser it runs in. It checks for each capability right before
 // using it, and falls back to the next way of doing the same thing.
 
-// Chrome before 148 only exposes `chrome.*`; its Manifest V3 methods return promises too.
-if (!globalThis.browser) {
+// A `browser` namespace that the browser provides itself returns a promise from every
+// asynchronous method. Chrome before 148 only exposes `chrome.*`. Its Manifest V3 methods
+// return promises too, except for some `contextMenus` methods in Chrome 121-122; see callMenus().
+const HAS_BROWSER_NAMESPACE = Boolean(globalThis.browser);
+if (!HAS_BROWSER_NAMESPACE) {
     globalThis.browser = chrome;
 }
 
 const MENU_ITEM_ID = 'c49bb168-99b0-479f-b560-30c6b4cc067a';
 const TITLE_COPY_ALL = 'Copy all tab URLs'; // Must match "default_title" in manifest.json.
 const TITLE_COPY_SELECTED = 'Copy selected tab URLs';
-const TITLE_ERROR_HINT = '\nThe last copy failed. Open the Tabbard options for details.';
 const DEFAULT_OPTIONS = { dontCopyTitles: false, copyOnlyCurrentWindow: false };
 const CLIPBOARD_PAGE_PATH = 'clipboard.html';
+// Address of the temporary tab that writeViaHelperTab() opens, without the session ID.
+const HELPER_TAB_URL = `${browser.runtime.getURL(CLIPBOARD_PAGE_PATH)}?session=`;
+const ERROR_BADGE_TEXT = '!';
 const ERROR_BADGE_COLOR = '#d93025';
 const STRATEGY_TIMEOUT_MS = 10_000;
-// Strategies that open a page need time to load it, and then up to STRATEGY_TIMEOUT_MS for the reply.
+// Strategies that open a page need time to load it before they can copy.
 const PAGE_STRATEGY_TIMEOUT_MS = 25_000;
+// The browser and platform names only add detail to a failure record, so they may not hold up the next copy.
+const DIAGNOSTICS_TIMEOUT_MS = 2_000;
 const ENVIRONMENT = typeof document === 'undefined' ? 'service worker' : 'document';
+
+// What the toolbar button says about the last copy.
+const FAILURE_NONE = 'none';
+const FAILURE_SAVED = 'saved'; // It failed, and the options page shows the details.
+const FAILURE_UNSAVED = 'unsaved'; // It failed, and the details could not be saved either.
+const TITLE_HINTS = {
+    [FAILURE_NONE]: '',
+    [FAILURE_SAVED]: '\nThe last copy failed. Open the Tabbard options for details.',
+    [FAILURE_UNSAVED]: '\nThe last copy failed, and its details could not be saved. Click to try again.'
+};
 
 // Firefox offers the same API as `browser.menus` too, but that name needs the "menus" permission.
 const menus = browser.contextMenus ?? browser.menus;
 
 /**
+ * One try of one clipboard strategy. A strategy that is still busy when its time is up must
+ * not carry on later, when a newer copy may already be on the clipboard, so every step that
+ * waits for the browser goes through untilAborted().
+ * @typedef {object} Attempt
+ * @property {AbortSignal} signal - Aborted when the time is up. Its reason is the error to report.
+ * @property {number} [windowId] - Window where the user clicked.
+ * @property {string} stage - What the strategy is doing, for the timeout message.
+ * @property {boolean} sent - Whether the text has been handed over for copying. From then on
+ *     a missing answer means an unknown outcome instead of a failure.
+ */
+
+/**
  * Ways to write to the clipboard, in order of preference. Each one is tried only if its
- * API exists, and the next one is tried if it fails.
+ * API exists, and the next one is tried if it fails. A strategy that copies through a page
+ * resolves with the name of the method that the page used.
  * @type {{name: string, timeoutMs: number, isAvailable: () => boolean,
- *     write: (text: string, context: {windowId?: number}) => Promise<void>}[]}
+ *     write: (text: string, attempt: Attempt) => Promise<string | void>}[]}
  */
 const CLIPBOARD_STRATEGIES = [
     {
@@ -65,7 +96,7 @@ const CLIPBOARD_STRATEGIES = [
         name: 'clipboard-api',
         timeoutMs: STRATEGY_TIMEOUT_MS,
         isAvailable: () => typeof globalThis.navigator?.clipboard?.writeText === 'function',
-        write: (text) => navigator.clipboard.writeText(text)
+        write: writeViaClipboardApi
     },
     {
         // Any background context with a DOM, if the Clipboard API is missing or refuses to write.
@@ -93,11 +124,19 @@ const CLIPBOARD_STRATEGIES = [
 // Caches only. The background context can be stopped between events at any time.
 let lastMenuTitle;
 let lastActionTitle;
-let copyFailed;
+let failure; // One of the FAILURE_ values, or undefined until it is read or set.
+let failureRead; // The read in progress, shared by the title updates that wait for it.
+let focusedWindowId; // Window whose selection the titles describe, or undefined until known.
+let titleUpdate = 0; // Number of the newest title update. Older ones that finish later are dropped.
 let lineBreak;
 let preferredStrategy;
-let clipboardQueue = Promise.resolve();
+// Copies finish one at a time, in the order of the clicks.
+let copyQueue = Promise.resolve();
+// Chrome allows one offscreen document, so it is opened and closed one step at a time.
+let offscreenSteps = Promise.resolve();
 const clipboardPageWaiters = new Map();
+// Tabs opened by writeViaHelperTab(). Browsers don't reuse tab IDs, so the IDs are kept.
+const helperTabIds = new Set();
 
 // Listeners are registered synchronously at the top level, so that their events can start
 // the background context. The toolbar button goes first, and a missing optional API only
@@ -124,19 +163,37 @@ listen(browser.runtime.onStartup, 'runtime.onStartup', () => {
 listen(browser.runtime.onMessage, 'runtime.onMessage', handleMessage);
 
 listen(browser.storage?.onChanged, 'storage.onChanged', (changes, areaName) => {
-    if (areaName === 'local' && 'lastError' in changes) {
-        showCopyFailed(changes.lastError.newValue !== undefined).catch(console.error);
+    if (areaName !== 'local' || !('lastError' in changes)) {
+        return;
     }
-});
-
-listen(browser.tabs?.onHighlighted, 'tabs.onHighlighted', ({ tabIds }) => {
-    setTitles(getTitle(tabIds.length)).catch(console.error);
+    const saved = changes.lastError.newValue !== undefined;
+    // An unsaved failure has no record that could be removed. This removal is an older one
+    // whose event arrives late, and it must not hide the newer failure.
+    if (!saved && failure === FAILURE_UNSAVED) {
+        return;
+    }
+    showFailure(saved ? FAILURE_SAVED : FAILURE_NONE).catch(console.error);
 });
 
 // The titles describe the selection of the focused window, which changes with the window.
-listen(browser.windows?.onFocusChanged, 'windows.onFocusChanged', (windowId) => {
+const tracksFocus = listen(browser.windows?.onFocusChanged, 'windows.onFocusChanged', (windowId) => {
+    // Without a window, another application has the focus, and the last window still counts.
     if (windowId !== browser.windows.WINDOW_ID_NONE) {
-        syncTitles({ windowId }).catch(console.error);
+        focusedWindowId = windowId;
+        refreshTitles().catch(console.error);
+    }
+});
+
+listen(browser.tabs?.onHighlighted, 'tabs.onHighlighted', ({ windowId, tabIds }) => {
+    if (windowId === focusedWindowId) {
+        titleUpdate += 1;
+        setTitles(getTitle(tabIds.length), titleUpdate).catch(console.error);
+    } else {
+        // A selection in another window doesn't change what a click in the focused window
+        // copies. But the focus may also have moved without an event, so the browser is asked
+        // which window has it, instead of trusting either this event or the last focus event.
+        focusedWindowId = undefined;
+        refreshTitles().catch(console.error);
     }
 });
 
@@ -145,16 +202,19 @@ listen(browser.windows?.onFocusChanged, 'windows.onFocusChanged', (windowId) => 
  * @param {object | undefined} event
  * @param {string} name - Event name for the log.
  * @param {Function} listener
+ * @returns {boolean} Whether the listener was added.
  */
 function listen(event, name, listener) {
     if (typeof event?.addListener !== 'function') {
         console.warn(`Tabbard: ${name} is not available in this browser. The feature that needs it is off.`);
-        return;
+        return false;
     }
     try {
         event.addListener(listener);
+        return true;
     } catch (error) {
         console.error(`Tabbard: could not listen to ${name}.`, error);
+        return false;
     }
 }
 
@@ -205,10 +265,13 @@ function isOwnPage(sender) {
  */
 async function initialize({ createMenu }) {
     if (createMenu) {
-        await createContextMenu();
+        // A problem with the menu must not keep the badge and the tooltip from coming back.
+        await createContextMenu().catch((error) => {
+            console.error('Tabbard could not create its context menu item.', error);
+        });
     }
     const { lastError } = await browser.storage.local.get({ lastError: null });
-    await showCopyFailed(lastError !== null);
+    await showFailure(lastError === null ? FAILURE_NONE : FAILURE_SAVED, { force: true });
 }
 
 /**
@@ -221,12 +284,17 @@ async function createContextMenu() {
     if (!menus) {
         return;
     }
-    await menus.removeAll();
-    await createMenuItem({
-        id: MENU_ITEM_ID,
-        title: TITLE_COPY_ALL,
-        contexts: supportsTabContext() ? ['tab', 'page'] : ['page']
-    });
+    await callMenus('removeAll');
+    const item = { id: MENU_ITEM_ID, title: TITLE_COPY_ALL };
+    if (supportsTabContext()) {
+        try {
+            await createMenuItem({ ...item, contexts: ['tab', 'page'] });
+            return;
+        } catch (error) {
+            console.warn('Tabbard: no menu item on tabs in this browser, only on pages.', error);
+        }
+    }
+    await createMenuItem({ ...item, contexts: ['page'] });
 }
 
 /**
@@ -236,20 +304,49 @@ async function createContextMenu() {
  */
 function createMenuItem(properties) {
     return new Promise((resolve, reject) => {
-        menus.create(properties, () => {
-            const error = browser.runtime.lastError;
-            if (error) {
-                reject(new Error(error.message));
-            } else {
-                resolve();
-            }
-        });
+        menus.create(properties, menuCallback(resolve, reject));
     });
+}
+
+/**
+ * Calls a `contextMenus` method that reports its outcome asynchronously.
+ * Chrome 121-122 return nothing from `removeAll()` and `update()` and report the outcome
+ * only to a callback. So `chrome.*` gets one call with a callback, which every Chrome
+ * version accepts, and a `browser` namespace of the browser's own gets a call for a promise.
+ * @param {'removeAll' | 'update'} method
+ * @param {...unknown} args
+ * @returns {Promise<void>}
+ */
+function callMenus(method, ...args) {
+    return new Promise((resolve, reject) => {
+        if (HAS_BROWSER_NAMESPACE) {
+            resolve(menus[method](...args));
+        } else {
+            menus[method](...args, menuCallback(resolve, reject));
+        }
+    });
+}
+
+/**
+ * @param {() => void} resolve
+ * @param {(error: Error) => void} reject
+ * @returns {() => void} Callback for a `contextMenus` method that settles a promise.
+ */
+function menuCallback(resolve, reject) {
+    return () => {
+        const error = browser.runtime.lastError;
+        if (error) {
+            reject(new Error(error.message));
+        } else {
+            resolve();
+        }
+    };
 }
 
 /**
  * Determines whether menu items can be added to the tab strip's context menu.
  * Firefox and Chrome 150+ support the 'tab' context; older Chromium rejects unknown contexts.
+ * Browsers that don't list their contexts get a try, see createContextMenu().
  * @returns {boolean}
  */
 function supportsTabContext() {
@@ -267,23 +364,30 @@ function getTitle(highlightedCount) {
 }
 
 /**
- * Updates both titles from the last focused window, even when the cached titles match.
+ * Updates both titles from the selection in the focused window, which it asks the browser for.
  * @returns {Promise<void>}
  */
-function resyncTitles() {
-    lastMenuTitle = undefined;
-    lastActionTitle = undefined;
-    return syncTitles({ lastFocusedWindow: true });
-}
-
-/**
- * Updates both titles from the selection in the window that matches the query.
- * @param {{windowId: number} | {lastFocusedWindow: boolean}} windowQuery
- * @returns {Promise<void>}
- */
-async function syncTitles(windowQuery) {
-    const highlighted = await browser.tabs.query({ ...windowQuery, highlighted: true });
-    await setTitles(getTitle(highlighted.length));
+async function refreshTitles() {
+    titleUpdate += 1;
+    const update = titleUpdate;
+    const windowQuery = focusedWindowId === undefined ? { lastFocusedWindow: true } : { windowId: focusedWindowId };
+    let highlighted;
+    try {
+        highlighted = await browser.tabs.query({ ...windowQuery, highlighted: true });
+    } catch (error) {
+        if (update === titleUpdate) {
+            focusedWindowId = undefined; // The window may be gone. Ask for the focused one next time.
+        }
+        throw error;
+    }
+    if (update !== titleUpdate) {
+        return; // A newer event describes the selection better than this answer.
+    }
+    // Without focus events, the focused window has to be asked for every time.
+    if (tracksFocus) {
+        focusedWindowId ??= highlighted[0]?.windowId;
+    }
+    await setTitles(getTitle(highlighted.length), update);
 }
 
 /**
@@ -291,24 +395,31 @@ async function syncTitles(windowQuery) {
  * together with a hint while the last copy has failed.
  * `tabs.onHighlighted` fires on every tab switch, so titles that didn't change are skipped.
  * @param {string} selectionTitle
+ * @param {number} update - Number of this title update, see `titleUpdate`.
  * @returns {Promise<void>}
  */
-async function setTitles(selectionTitle) {
-    const actionTitle = (await isCopyFailed()) ? selectionTitle + TITLE_ERROR_HINT : selectionTitle;
+async function setTitles(selectionTitle, update) {
+    const actionTitle = selectionTitle + TITLE_HINTS[await getFailure()];
+    if (update !== titleUpdate) {
+        return; // A newer update started while this one waited for the failure state.
+    }
     const updates = [];
 
     if (menus && selectionTitle !== lastMenuTitle) {
         lastMenuTitle = selectionTitle;
-        // Chrome 121-122 returns undefined instead of a promise here.
-        updates.push(Promise.resolve(menus.update(MENU_ITEM_ID, { title: selectionTitle })).catch((error) => {
-            lastMenuTitle = undefined; // Retry on the next event.
+        updates.push(callMenus('update', MENU_ITEM_ID, { title: selectionTitle }).catch((error) => {
+            if (lastMenuTitle === selectionTitle) {
+                lastMenuTitle = undefined; // Retry on the next event.
+            }
             throw error;
         }));
     }
     if (actionTitle !== lastActionTitle) {
         lastActionTitle = actionTitle;
         updates.push(browser.action.setTitle({ title: actionTitle }).catch((error) => {
-            lastActionTitle = undefined; // Retry on the next event.
+            if (lastActionTitle === actionTitle) {
+                lastActionTitle = undefined; // Retry on the next event.
+            }
             throw error;
         }));
     }
@@ -317,31 +428,67 @@ async function setTitles(selectionTitle) {
 }
 
 /**
- * @returns {Promise<boolean>} Whether the last copy failed. Read from storage once per
- *     background lifetime, then kept current by `storage.onChanged`.
+ * Reads values from storage. The first read of a background context also learns whether the
+ * last copy failed, without another trip to storage.
+ * @param {object} defaults - Keys to read, with the values for missing keys.
+ * @returns {Promise<object>}
  */
-async function isCopyFailed() {
-    if (copyFailed === undefined) {
-        const { lastError } = await browser.storage.local.get({ lastError: null });
-        copyFailed ??= lastError !== null;
+async function readStorage(defaults) {
+    if (failure !== undefined) {
+        return browser.storage.local.get(defaults);
     }
-    return copyFailed;
+    const [stored, badgeText] = await Promise.all([
+        browser.storage.local.get({ ...defaults, lastError: null }),
+        // A failure whose details could not be saved shows only on the toolbar button.
+        Promise.resolve().then(() => browser.action.getBadgeText({})).catch(() => '')
+    ]);
+    if (failure === undefined) { // Otherwise an event arrived meanwhile, and it is newer.
+        if (stored.lastError !== null) {
+            failure = FAILURE_SAVED;
+        } else {
+            failure = badgeText === ERROR_BADGE_TEXT ? FAILURE_UNSAVED : FAILURE_NONE;
+        }
+    }
+    return stored;
 }
 
 /**
- * Shows or hides the error badge and the tooltip hint.
- * @param {boolean} failed
+ * @returns {Promise<string>} One of the FAILURE_ values. Read once per background lifetime,
+ *     then kept current by showFailure().
+ */
+async function getFailure() {
+    if (failure === undefined) {
+        failureRead ??= readStorage({}).finally(() => {
+            failureRead = undefined;
+        });
+        await failureRead;
+    }
+    return failure;
+}
+
+/**
+ * Shows or hides the error badge and the tooltip hint. Nothing happens if they already show
+ * this state, as when `storage.onChanged` repeats what a copy has just shown.
+ * @param {string} next - One of the FAILURE_ values.
+ * @param {{force?: boolean}} [options] - `force` also shows a state that looks unchanged,
+ *     because a browser start resets the toolbar button.
  * @returns {Promise<void>}
  */
-async function showCopyFailed(failed) {
-    copyFailed = failed;
-    const badge = failed
-        ? Promise.all([
+async function showFailure(next, { force = false } = {}) {
+    if (force) {
+        lastMenuTitle = undefined;
+        lastActionTitle = undefined;
+    } else if (next === failure) {
+        return;
+    }
+    failure = next;
+    const badge = next === FAILURE_NONE
+        ? browser.action.setBadgeText({ text: '' })
+        : Promise.all([
             browser.action.setBadgeBackgroundColor({ color: ERROR_BADGE_COLOR }),
-            browser.action.setBadgeText({ text: '!' })
-        ])
-        : browser.action.setBadgeText({ text: '' });
-    await Promise.all([badge, resyncTitles()]);
+            browser.action.setBadgeText({ text: ERROR_BADGE_TEXT })
+        ]);
+    await Promise.all([badge, refreshTitles()]);
 }
 
 /**
@@ -350,12 +497,31 @@ async function showCopyFailed(failed) {
  * @param {object} [tab] - Tab where the toolbar button or the menu item was clicked.
  * @param {{strategy?: string}} [options] - Forces one clipboard strategy. Used by tests only,
  *     so the outcome isn't recorded.
- * @returns {Promise<{ok: boolean, environment: string, strategy?: string, error?: string}>}
+ * @returns {Promise<{ok: boolean, environment: string, strategy?: string, method?: string,
+ *     error?: string}>}
  */
-async function runCopy(tab, { strategy: forcedStrategy } = {}) {
-    let strategy;
+function runCopy(tab, { strategy: forcedStrategy } = {}) {
+    // The tabs are read right away, so the copy has them as they were at the click, however
+    // long earlier copies still take. Everything else waits for its turn, because the
+    // clipboard and the recorded outcome must end up as the last click left them.
+    const capture = withTimeout(captureTabs(tab), STRATEGY_TIMEOUT_MS, 'The browser did not list its tabs in time.');
+    capture.catch(() => {}); // finishCopy() reports the error when its turn comes.
+    const result = copyQueue.then(() => finishCopy(capture, forcedStrategy));
+    copyQueue = result.catch(() => {});
+    return result;
+}
+
+/**
+ * Second half of runCopy(), which runs for one copy at a time.
+ * @param {Promise<object>} capture - Result of captureTabs().
+ * @param {string} [forcedStrategy] - Name of the only clipboard strategy to try.
+ * @returns {Promise<object>} The result of runCopy().
+ */
+async function finishCopy(capture, forcedStrategy) {
+    let written;
     try {
-        strategy = await copyTabs(tab, forcedStrategy);
+        const captured = await capture;
+        written = await writeToClipboard(formatTabs(captured), captured.windowId, forcedStrategy);
     } catch (error) {
         console.error('Tabbard could not copy the tabs.', error);
         if (!forcedStrategy) {
@@ -364,50 +530,90 @@ async function runCopy(tab, { strategy: forcedStrategy } = {}) {
         return { ok: false, environment: ENVIRONMENT, error: describeError(error) };
     }
 
-    // storage.onChanged then clears the badge and the tooltip hint.
-    if (!forcedStrategy && await isCopyFailed().catch(() => true)) {
-        await browser.storage.local.remove('lastError').catch(console.error);
+    if (!forcedStrategy) {
+        await clearCopyError().catch(console.error);
     }
-    return { ok: true, environment: ENVIRONMENT, strategy };
+    return { ok: true, environment: ENVIRONMENT, ...written };
 }
 
 /**
- * Copies titles and URLs of the selected tabs, of the current window's tabs, or of all tabs.
+ * Reads the options and the tabs to copy: the selected tabs, the current window's tabs, or
+ * all tabs.
  * @param {object} [clickedTab] - Tab where the toolbar button or the menu item was clicked.
  *     `contextMenus.onClicked` doesn't always provide one.
- * @param {string} [forcedStrategy] - Name of the only clipboard strategy to try.
- * @returns {Promise<string | undefined>} Name of the clipboard strategy that worked, or
- *     undefined when there was nothing to copy.
+ * @returns {Promise<{tabs: object[], eol: string, dontCopyTitles: boolean, windowId: number}>}
  */
-async function copyTabs(clickedTab, forcedStrategy) {
-    const [options, eol, currentWindow] = await Promise.all([
-        browser.storage.local.get(DEFAULT_OPTIONS),
+async function captureTabs(clickedTab) {
+    const [options, eol, clicked] = await Promise.all([
+        readStorage(DEFAULT_OPTIONS),
         getLineBreak(),
-        clickedTab
-            ? browser.windows.get(clickedTab.windowId, { populate: true })
-            : browser.windows.getLastFocused({ populate: true })
+        readClickedWindow(clickedTab)
     ]);
 
-    // A multi-tab selection always belongs to a single window, and takes precedence.
-    const selection = currentWindow.tabs.filter((tab) => tab.highlighted);
     let tabs;
-    if (selection.length > 1) {
-        tabs = selection;
+    if (clicked.highlighted.length > 1) {
+        // A multi-tab selection always belongs to a single window, and takes precedence.
+        tabs = clicked.highlighted;
     } else if (options.copyOnlyCurrentWindow) {
-        tabs = currentWindow.tabs;
+        tabs = clicked.tabs ?? (await browser.windows.get(clicked.id, { populate: true })).tabs ?? [];
     } else {
         const windows = await browser.windows.getAll({ populate: true });
-        tabs = windows.flatMap((win) => win.tabs);
+        tabs = windows.flatMap((win) => win.tabs ?? []);
     }
+    return { tabs, eol, dontCopyTitles: options.dontCopyTitles, windowId: clicked.id };
+}
 
-    const entries = tabs.map((tab) => {
+/**
+ * Finds the window where the user clicked and its highlighted tabs. Only those are asked for
+ * if the click names its window: a selection needs no other tab, and a copy of all windows
+ * lists this window's tabs anyway.
+ * @param {object} [clickedTab]
+ * @returns {Promise<{id: number, highlighted: object[], tabs?: object[]}>} `tabs` has all
+ *     tabs of the window, if the browser had to be asked for the window itself.
+ */
+async function readClickedWindow(clickedTab) {
+    const windowId = clickedTab?.windowId;
+    if (Number.isInteger(windowId) && windowId >= 0) {
+        const highlighted = await browser.tabs.query({ windowId, highlighted: true });
+        return { id: windowId, highlighted: highlighted.sort((a, b) => a.index - b.index) };
+    }
+    const win = await browser.windows.getLastFocused({ populate: true });
+    const tabs = win.tabs ?? [];
+    return { id: win.id, highlighted: tabs.filter((tab) => tab.highlighted), tabs };
+}
+
+/**
+ * Turns the tabs into the text to copy.
+ * @param {{tabs: object[], eol: string, dontCopyTitles: boolean}} captured
+ * @returns {string}
+ * @throws {Error} If no tab has an address, so that the clipboard keeps its content and the
+ *     user learns that nothing was copied.
+ */
+function formatTabs({ tabs, eol, dontCopyTitles }) {
+    const entries = [];
+    for (const tab of tabs) {
         // `url` stays empty until a navigation commits; Chrome has the target in `pendingUrl` meanwhile.
-        const url = tab.url || tab.pendingUrl || '';
-        return options.dontCopyTitles ? url : `${tab.title ?? ''}${eol}${url}`;
-    });
-    const text = entries.join(options.dontCopyTitles ? eol : eol + eol);
+        const url = tab.url || tab.pendingUrl;
+        // A tab without an address is left out, and so is its line break.
+        if (url && !isHelperTab(tab)) {
+            entries.push(dontCopyTitles ? url : `${tab.title ?? ''}${eol}${url}`);
+        }
+    }
+    if (entries.length === 0) {
+        throw new Error('There was nothing to copy: the browser gave no address for any of the tabs.');
+    }
+    return entries.join(dontCopyTitles ? eol : eol + eol);
+}
 
-    return text ? writeToClipboard(text, { windowId: currentWindow.id }, forcedStrategy) : undefined;
+/**
+ * @param {object} tab
+ * @returns {boolean} Whether this is a tab that writeViaHelperTab() opened for an earlier
+ *     copy, which was still open when the tabs were read. Other extension pages are tabs
+ *     like any other.
+ */
+function isHelperTab(tab) {
+    return helperTabIds.has(tab.id)
+        || [tab.url, tab.pendingUrl].some((url) => typeof url === 'string' && url.startsWith(HELPER_TAB_URL));
 }
 
 /**
@@ -423,20 +629,6 @@ async function getLineBreak() {
 }
 
 /**
- * Writes text to the clipboard. Writes run one at a time, so that overlapping clicks never
- * race for the single offscreen document that Chrome allows.
- * @param {string} text
- * @param {{windowId?: number}} context - Window where the user clicked.
- * @param {string} [forcedStrategy] - Name of the only strategy to try.
- * @returns {Promise<string>} Name of the strategy that worked.
- */
-function writeToClipboard(text, context, forcedStrategy) {
-    const write = () => writeWithFirstWorkingStrategy(text, context, forcedStrategy);
-    clipboardQueue = clipboardQueue.then(write, write);
-    return clipboardQueue;
-}
-
-/**
  * @returns {object[]} The clipboard strategies whose APIs exist in this context.
  */
 function getAvailableStrategies() {
@@ -445,24 +637,32 @@ function getAvailableStrategies() {
 
 /**
  * Tries the available clipboard strategies until one works, starting with the one that
- * worked last time.
+ * worked last time in this background context.
  * @param {string} text
- * @param {{windowId?: number}} context
+ * @param {number} [windowId] - Window where the user clicked.
  * @param {string} [forcedStrategy] - Name of the only strategy to try.
- * @returns {Promise<string>} Name of the strategy that worked.
+ * @returns {Promise<{strategy: string, method?: string}>} The strategy that worked, and the
+ *     method that its page used.
  */
-async function writeWithFirstWorkingStrategy(text, context, forcedStrategy) {
+async function writeToClipboard(text, windowId, forcedStrategy) {
     const strategies = getAvailableStrategies()
         .filter((strategy) => !forcedStrategy || strategy.name === forcedStrategy)
         .sort((a, b) => (b.name === preferredStrategy) - (a.name === preferredStrategy));
 
     const errors = [];
+    let unconfirmed = false;
     for (const strategy of strategies) {
+        const attempt = startAttempt(strategy, windowId);
+        let method;
         try {
-            await withTimeout(strategy.write(text, context), strategy.timeoutMs, 'Timed out.');
+            method = await strategy.write(text, attempt);
         } catch (error) {
+            // Only a strategy that ran out of time after it sent the text may still have copied it.
+            unconfirmed ||= attempt.sent && error === attempt.signal.reason;
             errors.push(new Error(`${strategy.name}: ${error?.message ?? error}`, { cause: error }));
             continue;
+        } finally {
+            attempt.finish();
         }
         if (errors.length > 0) {
             console.warn(`Tabbard: copied with "${strategy.name}" after other methods failed.`, errors);
@@ -470,20 +670,67 @@ async function writeWithFirstWorkingStrategy(text, context, forcedStrategy) {
         if (!forcedStrategy) {
             preferredStrategy = strategy.name;
         }
-        return strategy.name;
+        return { strategy: strategy.name, method: method ?? undefined };
     }
 
-    throw new AggregateError(errors, strategies.length > 0
-        ? 'Every clipboard method failed.'
-        : 'This browser offers no clipboard method that Tabbard can use.');
+    let message = 'This browser offers no clipboard method that Tabbard can use.';
+    if (unconfirmed) {
+        message = 'No clipboard method confirmed the copy. One that did not answer in time may have copied the tabs anyway.';
+    } else if (strategies.length > 0) {
+        message = 'Every clipboard method failed.';
+    }
+    throw new AggregateError(errors, message);
+}
+
+/**
+ * Starts the clock of one try of a strategy.
+ * @param {{timeoutMs: number}} strategy
+ * @param {number} [windowId] - Window where the user clicked.
+ * @returns {Attempt & {finish: () => void}} `finish()` stops the clock.
+ */
+function startAttempt(strategy, windowId) {
+    const controller = new AbortController();
+    const attempt = { signal: controller.signal, windowId, stage: 'starting', sent: false };
+    const timer = setTimeout(() => {
+        // A write that is already under way can't be taken back, so its outcome stays open.
+        controller.abort(new Error(attempt.sent
+            ? 'No answer in time. The text may have been copied anyway.'
+            : `Timed out while ${attempt.stage}.`));
+    }, strategy.timeoutMs);
+    attempt.finish = () => clearTimeout(timer);
+    return attempt;
+}
+
+/**
+ * Waits for a step of a strategy, but no longer than the attempt lasts. The step itself
+ * can't be stopped; whatever it does after the attempt has ended is ignored here, so the
+ * caller must not use or leave behind what a late step created.
+ * @param {Promise<T>} promise
+ * @param {AbortSignal} signal - Signal of the attempt.
+ * @returns {Promise<T>}
+ * @template T
+ */
+function untilAborted(promise, signal) {
+    return new Promise((resolve, reject) => {
+        const abandon = () => reject(signal.reason);
+        if (signal.aborted) {
+            abandon();
+        } else {
+            signal.addEventListener('abort', abandon, { once: true });
+        }
+        Promise.resolve(promise).then(resolve, reject).finally(() => {
+            signal.removeEventListener('abort', abandon);
+        });
+    });
 }
 
 /**
  * Rejects if the promise doesn't settle in time.
- * @param {Promise<unknown>} promise
+ * @param {Promise<T>} promise
  * @param {number} ms
  * @param {string} message
- * @returns {Promise<unknown>}
+ * @returns {Promise<T>}
+ * @template T
  */
 function withTimeout(promise, ms, message) {
     let timer;
@@ -491,6 +738,17 @@ function withTimeout(promise, ms, message) {
         timer = setTimeout(() => reject(new Error(message)), ms);
     });
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Copies with the Clipboard API of this context.
+ * @param {string} text
+ * @param {Attempt} attempt
+ * @returns {Promise<void>}
+ */
+async function writeViaClipboardApi(text, attempt) {
+    attempt.sent = true;
+    await untilAborted(navigator.clipboard.writeText(text), attempt.signal);
 }
 
 /**
@@ -515,9 +773,43 @@ async function writeViaExecCommand(text) {
 /**
  * Copies through clipboard.html opened as an offscreen document, then closes the document.
  * @param {string} text
+ * @param {Attempt} attempt
+ * @returns {Promise<string>} Name of the method that the document used.
+ */
+async function writeViaOffscreenDocument(text, attempt) {
+    attempt.stage = 'opening the offscreen document';
+    await untilAborted(queueOffscreenStep(() => openOffscreenDocument(attempt.signal)), attempt.signal);
+    try {
+        return await sendToClipboardPage(text, null, attempt);
+    } finally {
+        // Not awaited: the copy has its outcome, which a slow or failed close must not change.
+        // The next attempt that needs the document waits for this step instead.
+        queueOffscreenStep(() => browser.offscreen.closeDocument()).catch(console.error);
+    }
+}
+
+/**
+ * Runs a step that opens or closes the offscreen document after all earlier steps, including
+ * those of attempts that have given up. A document is therefore always closed by the attempt
+ * that opened it, before the next attempt opens its own.
+ * @param {() => Promise<void>} step
  * @returns {Promise<void>}
  */
-async function writeViaOffscreenDocument(text) {
+function queueOffscreenStep(step) {
+    const result = offscreenSteps.then(step);
+    offscreenSteps = result.catch(() => {});
+    return result;
+}
+
+/**
+ * Opens clipboard.html as the offscreen document. Runs as a step of queueOffscreenStep().
+ * @param {AbortSignal} signal - Signal of the attempt that wants the document.
+ * @returns {Promise<void>}
+ */
+async function openOffscreenDocument(signal) {
+    if (signal.aborted) {
+        return; // The attempt gave up while it waited for earlier steps.
+    }
     const options = {
         url: CLIPBOARD_PAGE_PATH,
         reasons: [browser.offscreen.Reason?.CLIPBOARD ?? 'CLIPBOARD'],
@@ -528,92 +820,123 @@ async function writeViaOffscreenDocument(text) {
     } catch (error) {
         // Only one offscreen document may exist. One is left over if the service worker was
         // stopped before it could close it, so close that one and try again.
+        if (signal.aborted || !(await hasOffscreenDocument())) {
+            throw error;
+        }
         await browser.offscreen.closeDocument().catch(() => {
             throw error;
         });
         await browser.offscreen.createDocument(options);
     }
-
-    try {
-        await withTimeout(sendToClipboardPage(text, null), STRATEGY_TIMEOUT_MS, 'The offscreen document did not reply.');
-    } finally {
-        // A failure to close must not hide the result of the copy.
-        await browser.offscreen.closeDocument().catch(console.error);
+    if (signal.aborted) {
+        // The attempt gave up while the document was opening, so nothing else would close it.
+        await browser.offscreen.closeDocument();
     }
+}
+
+/**
+ * @returns {Promise<boolean>} Whether an offscreen document is open. Also true if the
+ *     browser can't tell, because closing a document that isn't there merely fails.
+ */
+async function hasOffscreenDocument() {
+    if (typeof browser.runtime.getContexts !== 'function') {
+        return true;
+    }
+    const contexts = await browser.runtime.getContexts({
+        contextTypes: [browser.runtime.ContextType?.OFFSCREEN_DOCUMENT ?? 'OFFSCREEN_DOCUMENT']
+    });
+    return contexts.length > 0;
 }
 
 /**
  * Copies through clipboard.html opened in an inactive tab, then closes the tab.
  * @param {string} text
- * @param {{windowId?: number}} context
- * @returns {Promise<void>}
+ * @param {Attempt} attempt
+ * @returns {Promise<string>} Name of the method that the tab used.
  */
-async function writeViaHelperTab(text, { windowId }) {
+async function writeViaHelperTab(text, attempt) {
     const session = crypto.randomUUID();
-    const ready = waitForClipboardPage(session, STRATEGY_TIMEOUT_MS);
-    let tabId;
+    // Waits from before the tab exists, so that a page that loads fast can't announce itself too early.
+    const ready = waitForClipboardPage(session);
+    attempt.stage = 'opening the helper tab';
+    const tabId = openHelperTab(session, attempt.windowId);
     try {
-        const tab = await browser.tabs.create({
-            url: browser.runtime.getURL(`${CLIPBOARD_PAGE_PATH}?session=${session}`),
-            active: false,
-            ...(windowId === undefined ? {} : { windowId })
-        });
-        tabId = tab.id;
-        await ready.promise;
-        await withTimeout(sendToClipboardPage(text, session), STRATEGY_TIMEOUT_MS, 'The helper tab did not reply.');
+        await untilAborted(tabId, attempt.signal);
+        attempt.stage = 'waiting for the helper tab to load';
+        await untilAborted(ready.promise, attempt.signal);
+        return await sendToClipboardPage(text, session, attempt);
     } finally {
         ready.cancel();
-        if (tabId !== undefined) {
-            await browser.tabs.remove(tabId).catch(console.error);
-        }
+        // Not awaited: the copy has its outcome, which a slow or failed close must not change.
+        // This also closes a tab that only finishes opening after the attempt has given up.
+        // A tab that failed to open has nothing to close, and its error is already reported.
+        tabId.then((id) => browser.tabs.remove(id), () => {}).catch(console.error);
     }
 }
 
 /**
- * Waits for the 'clipboard-page-ready' message of the helper tab with this session.
+ * Opens clipboard.html in an inactive tab and remembers the tab, see isHelperTab().
  * @param {string} session
- * @param {number} timeoutMs
+ * @param {number} [windowId] - Window for the tab. Without it, the browser picks the window.
+ * @returns {Promise<number>} ID of the tab.
+ */
+async function openHelperTab(session, windowId) {
+    const tab = await browser.tabs.create({
+        url: HELPER_TAB_URL + session,
+        active: false,
+        ...(windowId === undefined ? {} : { windowId })
+    });
+    helperTabIds.add(tab.id);
+    return tab.id;
+}
+
+/**
+ * Waits for the 'clipboard-page-ready' message of the helper tab with this session. The
+ * promise never rejects; the attempt's clock limits the wait.
+ * @param {string} session
  * @returns {{promise: Promise<void>, cancel: () => void}}
  */
-function waitForClipboardPage(session, timeoutMs) {
-    let timer;
-    const promise = new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('The helper tab did not load in time.')), timeoutMs);
+function waitForClipboardPage(session) {
+    const promise = new Promise((resolve) => {
         clipboardPageWaiters.set(session, resolve);
     });
-    const cancel = () => {
-        clearTimeout(timer);
-        clipboardPageWaiters.delete(session);
-    };
-    return { promise, cancel };
+    return { promise, cancel: () => clipboardPageWaiters.delete(session) };
 }
 
 /**
  * Sends text to clipboard.html and waits for its reply.
  * @param {string} text
  * @param {string | null} session - Session of the helper tab, or null for the offscreen document.
- * @returns {Promise<void>}
+ * @param {Attempt} attempt
+ * @returns {Promise<string>} Name of the method that the page used.
  */
-async function sendToClipboardPage(text, session) {
-    const reply = await browser.runtime.sendMessage({
+async function sendToClipboardPage(text, session, attempt) {
+    attempt.signal.throwIfAborted(); // Text of an attempt that is over must never be sent.
+    attempt.sent = true;
+    const reply = await untilAborted(browser.runtime.sendMessage({
         target: 'clipboard-page',
         type: 'copy-data-to-clipboard',
         session,
         data: text
-    });
+    }), attempt.signal);
     if (reply?.ok !== true) {
         throw new Error(`The clipboard page could not copy: ${reply?.error ?? 'no reply'}.`);
     }
+    return reply.method;
 }
 
 /**
- * Saves a failed copy for the options page, which offers to report it.
- * The record holds diagnostics only, never tab titles or URLs, and it stays on the device.
+ * Saves a failed copy for the options page, which offers to report it, and shows it on the
+ * toolbar button. Tabbard puts diagnostics into the record, never tab titles or URLs, and
+ * the record stays on the device until the user opens the report link.
  * @param {unknown} error
  * @returns {Promise<void>}
  */
 async function recordCopyError(error) {
-    const [browserName, os] = await Promise.all([describeBrowser(), describePlatform()]);
+    const [browserName, os] = await Promise.all([
+        withTimeout(describeBrowser(), DIAGNOSTICS_TIMEOUT_MS, 'Timed out.').catch(() => navigator.userAgent),
+        withTimeout(describePlatform(), DIAGNOSTICS_TIMEOUT_MS, 'Timed out.').catch(() => 'unknown')
+    ]);
     const lastError = {
         time: new Date().toISOString(),
         message: describeError(error),
@@ -622,12 +945,33 @@ async function recordCopyError(error) {
         os,
         environment: ENVIRONMENT
     };
+    let next = FAILURE_SAVED;
     try {
         await browser.storage.local.set({ lastError });
     } catch (storageError) {
-        console.error(storageError);
-        await showCopyFailed(true); // storage.onChanged won't do it.
+        console.error('Tabbard could not save the details of the failed copy.', storageError);
+        // The options page may still have the details of an earlier failure. Without any,
+        // the tooltip must not send the user there.
+        const previous = await getFailure().catch(() => undefined);
+        next = previous === FAILURE_SAVED ? FAILURE_SAVED : FAILURE_UNSAVED;
     }
+    // Not left to storage.onChanged, whose event may arrive after the next copy has finished.
+    await showFailure(next);
+}
+
+/**
+ * Removes the record of an earlier failure after a successful copy, and clears the badge
+ * and the tooltip hint.
+ * @returns {Promise<void>} Rejects if the record could not be removed. The badge then stays,
+ *     like the record that the options page still shows.
+ */
+async function clearCopyError() {
+    if (await getFailure() === FAILURE_NONE) {
+        return;
+    }
+    await browser.storage.local.remove('lastError');
+    // Not left to storage.onChanged, which stays silent if there was no record to remove.
+    await showFailure(FAILURE_NONE);
 }
 
 /**
