@@ -66,6 +66,8 @@ The unit tests in [test/unit](test/unit) run `background.js`, `clipboard.js` and
 
 The end-to-end test downloads the browser into `~/.cache/tabbard-browsers`, opens a visible window and overwrites the clipboard, so leave the computer alone while it runs. On Linux it needs an X server, such as `xvfb-run`, and `xclip`. Run `node test/e2e.mjs` without arguments to see its options. It exits with 1 if a check failed, including when the options page never enables its controls or the background script doesn't answer. Exit code 3 means the test setup failed, for example because the browser couldn't start or load Tabbard.
 
+For Firefox Beta, the canary uses the released Beta version from [Mozilla's product details](https://product-details.mozilla.org/1.0/firefox_versions.json) rather than the Developer Edition version. The two builds can ship at different times.
+
 ### Expected warnings
 
 Chrome and Firefox share one `manifest.json`, so each browser warns about the parts meant for the other one. Each browser ignores the part it warns about and loads the rest, so these warnings need no fix:

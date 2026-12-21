@@ -139,6 +139,7 @@ let offscreenSteps = Promise.resolve();
 const clipboardPageWaiters = new Map();
 // Tabs opened by writeViaHelperTab(). Browsers don't reuse tab IDs, so the IDs are kept.
 const helperTabIds = new Set();
+const openingHelpers = new Map(); // Session to window and provisional tab ID, until tabs.create answers.
 
 const writeBadgeText = latestWriter((text) => browser.action.setBadgeText({ text }), 'updating the badge');
 const writeActionTitle = latestWriter((title) => browser.action.setTitle({ title }), 'updating the toolbar title');
@@ -168,6 +169,31 @@ listen(browser.runtime.onStartup, 'runtime.onStartup', () => {
 });
 
 listen(browser.runtime.onMessage, 'runtime.onMessage', handleMessage);
+
+listen(browser.tabs?.onCreated, 'tabs.onCreated', (tab) => {
+    if (openingHelpers.size === 0 || tab.active) {
+        return;
+    }
+    // Firefox can announce the tab before either tabs.create or clipboard.html answers.
+    // Its temporary title may already name the session, even while the URL is blank.
+    const blank = tab.url === 'about:blank' && !tab.pendingUrl;
+    for (const [session, opening] of openingHelpers) {
+        if (opening.windowId !== tab.windowId) {
+            continue;
+        }
+        const url = HELPER_TAB_URL + session;
+        if (tab.url === url || tab.pendingUrl === url || (blank && tab.title?.includes(session))) {
+            helperTabIds.add(tab.id);
+            openingHelpers.delete(session);
+            return;
+        }
+        // Only the active attempt can claim a new, still unidentified blank tab.
+        // Keep that ID for queued snapshots, but never claim another after timeout.
+        if (blank && tab.status === 'loading' && opening.tabId === undefined && clipboardPageWaiters.has(session)) {
+            opening.tabId = tab.id;
+        }
+    }
+});
 
 listen(browser.storage?.onChanged, 'storage.onChanged', (changes, areaName) => {
     if (areaName !== 'local' || !('lastError' in changes)) {
@@ -236,6 +262,9 @@ function handleMessage(message, sender, sendResponse) {
     }
     switch (message.type) {
         case 'clipboard-page-ready':
+            if (sender.tab && sender.url === HELPER_TAB_URL + message.session && openingHelpers.delete(message.session)) {
+                helperTabIds.add(sender.tab.id);
+            }
             clipboardPageWaiters.get(message.session)?.();
             return undefined;
         case 'get-diagnostics':
@@ -640,6 +669,13 @@ function formatTabs({ tabs, eol, dontCopyTitles }) {
  *     like any other.
  */
 function isHelperTab(tab) {
+    if (tab.url === 'about:blank' && !tab.pendingUrl && tab.status === 'loading') {
+        for (const opening of openingHelpers.values()) {
+            if (tab.id === opening.tabId) {
+                return true;
+            }
+        }
+    }
     return helperTabIds.has(tab.id)
         || [tab.url, tab.pendingUrl].some((url) => typeof url === 'string' && url.startsWith(HELPER_TAB_URL));
 }
@@ -932,13 +968,18 @@ async function writeViaHelperTab(text, attempt) {
  * @returns {Promise<number>} ID of the tab.
  */
 async function openHelperTab(session, windowId) {
-    const tab = await browser.tabs.create({
-        url: HELPER_TAB_URL + session,
-        active: false,
-        ...(windowId === undefined ? {} : { windowId })
-    });
-    helperTabIds.add(tab.id);
-    return tab.id;
+    openingHelpers.set(session, { windowId });
+    try {
+        const tab = await browser.tabs.create({
+            url: HELPER_TAB_URL + session,
+            active: false,
+            ...(windowId === undefined ? {} : { windowId })
+        });
+        helperTabIds.add(tab.id);
+        return tab.id;
+    } finally {
+        openingHelpers.delete(session);
+    }
 }
 
 /**
