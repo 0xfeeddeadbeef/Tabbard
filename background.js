@@ -139,7 +139,7 @@ let offscreenSteps = Promise.resolve();
 const clipboardPageWaiters = new Map();
 // Tabs opened by writeViaHelperTab(). Browsers don't reuse tab IDs, so the IDs are kept.
 const helperTabIds = new Set();
-const openingHelpers = new Map(); // Session to window and provisional tab ID, until tabs.create answers.
+const openingHelpers = new Map(); // Session to window ID until the helper is identified.
 
 const writeBadgeText = latestWriter((text) => browser.action.setBadgeText({ text }), 'updating the badge');
 const writeActionTitle = latestWriter((title) => browser.action.setTitle({ title }), 'updating the toolbar title');
@@ -174,23 +174,19 @@ listen(browser.tabs?.onCreated, 'tabs.onCreated', (tab) => {
     if (openingHelpers.size === 0 || tab.active) {
         return;
     }
-    // Firefox can announce the tab before either tabs.create or clipboard.html answers.
-    // Its temporary title may already name the session, even while the URL is blank.
-    const blank = tab.url === 'about:blank' && !tab.pendingUrl;
-    for (const [session, opening] of openingHelpers) {
-        if (opening.windowId !== tab.windowId) {
+    // Firefox labels the initial about:blank with the destination URL minus its scheme.
+    // A blank tab in the right window isn't enough: it could belong to the user.
+    for (const [session, windowId] of openingHelpers) {
+        if (windowId !== tab.windowId) {
             continue;
         }
         const url = HELPER_TAB_URL + session;
-        if (tab.url === url || tab.pendingUrl === url || (blank && tab.title?.includes(session))) {
+        const matchesInitialTitle = tab.url === 'about:blank' && !tab.pendingUrl
+            && (tab.title === url || tab.title === url.split('://')[1]);
+        if (tab.url === url || tab.pendingUrl === url || matchesInitialTitle) {
             helperTabIds.add(tab.id);
             openingHelpers.delete(session);
             return;
-        }
-        // Only the active attempt can claim a new, still unidentified blank tab.
-        // Keep that ID for queued snapshots, but never claim another after timeout.
-        if (blank && tab.status === 'loading' && opening.tabId === undefined && clipboardPageWaiters.has(session)) {
-            opening.tabId = tab.id;
         }
     }
 });
@@ -669,13 +665,6 @@ function formatTabs({ tabs, eol, dontCopyTitles }) {
  *     like any other.
  */
 function isHelperTab(tab) {
-    if (tab.url === 'about:blank' && !tab.pendingUrl && tab.status === 'loading') {
-        for (const opening of openingHelpers.values()) {
-            if (tab.id === opening.tabId) {
-                return true;
-            }
-        }
-    }
     return helperTabIds.has(tab.id)
         || [tab.url, tab.pendingUrl].some((url) => typeof url === 'string' && url.startsWith(HELPER_TAB_URL));
 }
@@ -968,7 +957,7 @@ async function writeViaHelperTab(text, attempt) {
  * @returns {Promise<number>} ID of the tab.
  */
 async function openHelperTab(session, windowId) {
-    openingHelpers.set(session, { windowId });
+    openingHelpers.set(session, windowId);
     try {
         const tab = await browser.tabs.create({
             url: HELPER_TAB_URL + session,

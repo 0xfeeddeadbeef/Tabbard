@@ -835,10 +835,12 @@ export class FakeBrowser {
                 query: (queryInfo) => call('tabs.query', () => structuredClone(queryTabs(queryInfo))),
                 create: ({ url, windowId = this.lastFocusedWindowId }) => call('tabs.create', () => {
                     const helper = url.startsWith(`${EXTENSION_URL}clipboard.html`);
-                    // A new tab has no address yet. Chrome tells where it is going, Firefox doesn't.
+                    // Chrome provides pendingUrl. Firefox's TabOpen event exposes the
+                    // destination as the initial label while the URL is still about:blank.
                     const tab = this.addTab(windowId, this.isFirefox
-                        ? { url: 'about:blank', title: 'New Tab', status: 'loading', active: false, highlighted: false }
+                        ? { url: 'about:blank', title: url.replace(/^[^:]+:\/\//, ''), active: false, highlighted: false }
                         : { url: '', pendingUrl: url, status: 'loading', active: false, highlighted: false });
+                    tab.status = 'loading';
                     this.#call(context, 'page.load', () => {}).then(() => {
                         if (!this.allTabs.includes(tab)) {
                             return; // Closed before it could load.

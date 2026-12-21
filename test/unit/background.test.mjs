@@ -644,6 +644,8 @@ describe("Tabbard's helper tab is not copied (finding 4)", () => {
         await loading.called;
         assert.equal(main.tabs.at(-1).url, 'about:blank');
         assert.equal(main.tabs.at(-1).pendingUrl, undefined);
+        // By the time of the next click only the ID from onCreated distinguishes the helper.
+        main.tabs.at(-1).title = blank.title;
         expected.push(world.addTab(other.id, blank));
 
         const second = page.copy();
@@ -656,6 +658,26 @@ describe("Tabbard's helper tab is not copied (finding 4)", () => {
         await loading.release();
         assert.deepEqual(world.allTabs, expected);
         assert.deepEqual(texts(world), [textOf(world, expected)]);
+    });
+
+    test('a blank tab created while a Firefox helper is pending stays in the queued copy', async () => {
+        const { world, main } = createWorld({ kind: 'firefox' });
+        const page = world.openOptionsPage(main.id, { script: false });
+        const opening = world.hold('tabs.create', { before: true });
+        const first = page.copy('helper-tab');
+        await opening.called;
+
+        world.addTab(main.id, { url: 'about:blank', title: 'New Tab', status: 'loading' });
+        const expected = textOf(world, world.allTabs);
+        const second = page.copy();
+        await world.clock.advance(25_000);
+        assert.equal((await first).ok, false);
+        assert.equal((await second).ok, true);
+        assert.deepEqual(texts(world), [expected]);
+
+        await opening.release();
+        assert.equal(textOf(world, world.allTabs), expected);
+        assert.deepEqual(texts(world), [expected]);
     });
 
     test('a helper that never opened does not claim a blank tab created after timeout', async () => {
