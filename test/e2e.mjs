@@ -14,6 +14,11 @@
 //
 // The test opens a visible browser window and overwrites the clipboard. On Linux it needs an
 // X server (for example `xvfb-run`) and `xclip`.
+//
+// Exit codes: 0 if every check passed, 1 if a check failed, 2 for wrong arguments, and 3 if
+// the test could not start the browser or load Tabbard into it. That last case is a problem
+// of the test setup, such as a failed download or a driver that is too old for the browser,
+// and says nothing about Tabbard.
 
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -36,18 +41,40 @@ const FIREFOX_EXTENSION_UUID = '5ab6b1e4-7b0f-4c8e-9d63-2b5a3c0e7a11';
 const SENTINEL = 'tabbard-e2e-clipboard-sentinel';
 const EOL = process.platform === 'win32' ? '\r\n' : '\n';
 const TIMEOUT_MS = 20_000;
+// A copy may take this long with nothing wrong in the test: background.js gives the browser
+// 10 s to list the tabs, and then 10 s to each clipboard method, or 25 s if it opens a page.
+const COPY_TIMEOUT_MS = 75_000;
+// For one run of the operating system's clipboard tool.
+const CLIPBOARD_TOOL_TIMEOUT_MS = 10_000;
 const TITLE_COPY_ALL = 'Copy all tab URLs';
 const TITLE_COPY_SELECTED = 'Copy selected tab URLs';
+const EXIT_CHECK_FAILED = 1;
+const EXIT_USAGE = 2;
+const EXIT_SETUP_FAILED = 3;
 
 // How Tabbard should work when nothing changed in the browser: the background environment,
-// and the clipboard methods that may come first among those the browser offers. Anything else
-// means that a browser change forced Tabbard onto a fallback, which the canary reports.
+// and the clipboard methods that the browser must offer, in Tabbard's order of preference.
+// An ordinary copy must use the first one. A method that is missing, new or in another place
+// means that the browser changed what extensions get, which the canary reports even though
+// Tabbard still copies through another method.
 const EXPECTED = {
-    // Chrome 157 exposes the Clipboard API to extension service workers. Chrome 155 doesn't,
-    // so it copies through the offscreen document.
-    chrome: { environment: 'service worker', primaryStrategies: ['clipboard-api', 'offscreen-document'] },
-    firefox: { environment: 'document', primaryStrategies: ['clipboard-api'] }
+    chrome: {
+        environment: 'service worker',
+        strategies: ['clipboard-api', 'offscreen-document', 'helper-tab'],
+        // Chrome 157 exposes the Clipboard API to extension service workers. Before that it
+        // may be missing, and then Tabbard copies through the offscreen document.
+        since: { 'clipboard-api': 157 }
+    },
+    firefox: {
+        environment: 'document',
+        strategies: ['clipboard-api', 'exec-command', 'helper-tab'],
+        since: {}
+    }
 };
+// What clipboard.html must copy with, when a clipboard method copies through that page.
+// The page falls back to the Clipboard API, which needs a focus that it doesn't have.
+const PAGE_STRATEGIES = ['offscreen-document', 'helper-tab'];
+const EXPECTED_PAGE_METHOD = 'exec-command';
 
 const { values: args } = parseArgs({
     options: {
@@ -59,35 +86,46 @@ const { values: args } = parseArgs({
 
 if (!Object.hasOwn(EXPECTED, args.browser ?? '')) {
     console.error('Usage: node test/e2e.mjs --browser chrome|firefox [--channel <channel>] [--executable <path>]');
-    process.exit(2);
+    process.exit(EXIT_USAGE);
 }
 
 const expected = EXPECTED[args.browser];
 const results = [];
+// What the test is doing to get ready. Empty once Tabbard runs and its checks have begun.
+let setupStep = 'reading the versions of the browser drivers';
 let instance;
 let server;
 let browserVersion = `${args.browser} ${args.channel}`;
+let browserBuild = args.executable ? `executable ${args.executable}` : 'not installed';
+let drivers = 'unknown';
 
 try {
+    // Scheduled runs use the latest drivers instead of the locked ones, so the versions that
+    // really ran are part of every report.
+    drivers = `puppeteer-core ${await packageVersion('puppeteer-core')}, @puppeteer/browsers ${await packageVersion('@puppeteer/browsers')}`;
+    console.log(`Drivers: ${drivers}`);
+    setupStep = 'installing the browser';
     const executablePath = args.executable ?? await installBrowser(args.browser, args.channel);
+    setupStep = 'starting the browser';
     server = await startServer();
-    instance = await launchBrowser(args.browser, executablePath);
-    browserVersion = await instance.version();
+    instance = await withDeadline(launchBrowser(args.browser, executablePath), 2 * COPY_TIMEOUT_MS, 'the browser to start');
+    browserVersion = await withDeadline(instance.version(), TIMEOUT_MS, 'the browser to tell its version');
     console.log(`Testing Tabbard in ${browserVersion}`);
     await runTests();
 } catch (error) {
-    results.push({ name: 'Setup', ok: false, details: describe(error) });
-    console.log(`FAIL  Setup\n      ${describe(error)}`);
+    const name = setupStep ? `Setup: ${setupStep}` : 'Test run';
+    results.push({ name, ok: false, setup: Boolean(setupStep), details: describe(error) });
+    console.log(`FAIL  ${name}\n      ${describe(error).replaceAll('\n', '\n      ')}`);
 } finally {
     await instance?.close().catch(() => {});
     server?.close();
 }
 
-await report();
-process.exitCode = results.length > 0 && results.every((result) => result.ok !== false) ? 0 : 1;
+process.exitCode = await report();
 
 async function runTests() {
-    const extension = await instance.installExtension(EXTENSION_DIR);
+    setupStep = 'loading Tabbard into the browser';
+    const extension = await withDeadline(instance.installExtension(EXTENSION_DIR), TIMEOUT_MS, 'the browser to load Tabbard');
     let extensionBase;
     if (args.browser === 'chrome') {
         extensionBase = `chrome-extension://${extension.id}/`;
@@ -96,20 +134,34 @@ async function runTests() {
         extensionBase = `moz-extension://${FIREFOX_EXTENSION_UUID}/`;
     }
 
-    const optionsPage = await instance.newPage();
+    setupStep = 'opening the options page of Tabbard';
+    const optionsUrl = `${extensionBase}options.html`;
+    const optionsPage = await withDeadline(instance.newPage(), TIMEOUT_MS, 'a new tab');
     // Firefox sends no WebDriver BiDi load events for extension pages (bug 1755014), so the
     // navigation must not wait for them; waitForSelector() waits for the page instead.
-    await optionsPage.goto(`${extensionBase}options.html`, args.browser === 'firefox' ? { waitUntil: [] } : {});
+    await withDeadline(optionsPage.goto(optionsUrl, args.browser === 'firefox' ? { waitUntil: [] } : {}), TIMEOUT_MS, 'the options page');
     await optionsPage.waitForSelector('#dontcopytitles:not([disabled])', { timeout: TIMEOUT_MS });
-    const inOptionsPage = (fn, ...fnArgs) => optionsPage.evaluate(fn, ...fnArgs);
+    // Nothing that the page is asked to do may take forever, or the run would hang instead of failing.
+    const inOptionsPageWithin = (ms, fn, ...fnArgs) => withDeadline(optionsPage.evaluate(fn, ...fnArgs), ms, 'the options page to answer');
+    const inOptionsPage = (fn, ...fnArgs) => inOptionsPageWithin(TIMEOUT_MS, fn, ...fnArgs);
 
+    setupStep = 'opening the test pages';
     // Pages 1-3 open next to the options page; page 4 opens in a second window.
     const pages = [1, 2, 3, 4].map((n) => ({
         url: `http://127.0.0.1:${server.address().port}/page/${n}`,
         title: pageTitle(n)
     }));
-    const block = (page) => `${page.title}${EOL}${page.url}`;
-    const hasBlock = (text, page) => text.split(EOL + EOL).includes(block(page));
+    const readWindows = () => inOptionsPage(async () => {
+        const current = await browser.tabs.getCurrent();
+        const tabs = await browser.tabs.query({});
+        const inTabStripOrder = (windowId) => tabs.filter((tab) => tab.windowId === windowId)
+            .sort((a, b) => a.index - b.index)
+            .map((tab) => ({ id: tab.id, url: tab.url, title: tab.title }));
+        const otherWindowIds = [...new Set(tabs.map((tab) => tab.windowId))].filter((windowId) => windowId !== current.windowId);
+        return { main: inTabStripOrder(current.windowId), others: otherWindowIds.map(inTabStripOrder) };
+    });
+    // The browser starts with a tab of its own, which Tabbard copies like any other tab.
+    const initialTabs = (await readWindows()).main.filter((tab) => tab.url !== optionsUrl);
 
     await inOptionsPage(async (urls) => {
         const current = await browser.tabs.getCurrent();
@@ -125,6 +177,32 @@ async function runTests() {
         return titles.every((title) => tabs.some((tab) => tab.status === 'complete' && tab.title === title));
     }, pages.map((page) => page.title)));
 
+    // Every tab that exists now, so that the checks can tell exactly what a copy must contain:
+    // no tab missing, none twice, none that doesn't belong there.
+    const windows = await readWindows();
+    const optionsTab = { url: optionsUrl, title: 'Tabbard Options' };
+    const mainWindow = [...windows.main.slice(0, initialTabs.length), optionsTab, ...pages.slice(0, 3)];
+    const secondWindow = [pages[3]];
+    const urlsOf = (tabs) => tabs.map((tab) => tab.url);
+    try {
+        assert.deepEqual(
+            { main: urlsOf(windows.main), others: windows.others.map(urlsOf) },
+            { main: [...urlsOf(initialTabs), optionsUrl, ...urlsOf(pages.slice(0, 3))], others: [urlsOf(secondWindow)] }
+        );
+    } catch (error) {
+        throw new Error(`The browser does not have the tabs that the test opened, in the order in which it opened them.\n${describe(error)}`, { cause: error });
+    }
+
+    const block = (tab) => `${tab.title}${EOL}${tab.url}`;
+    // Tabbard leaves out a tab that has no address.
+    const textOf = (tabs, titles = true) => tabs.filter((tab) => tab.url)
+        .map((tab) => (titles ? block(tab) : tab.url))
+        .join(titles ? EOL + EOL : EOL);
+    // The tabs of a window stay together and in the order of its tab strip. Which window
+    // comes first is up to the browser.
+    const allWindowsTexts = (titles = true) => [[mainWindow, secondWindow], [secondWindow, mainWindow]]
+        .map((order) => textOf(order.flat(), titles));
+
     // Highlights the given URLs in the options page's window, or only the options page.
     const highlight = (urls = []) => inOptionsPage(async (urlsToHighlight) => {
         const current = await browser.tabs.getCurrent();
@@ -138,7 +216,8 @@ async function runTests() {
     // Copies as if the user clicked in the options page's window.
     const copy = async (message = {}) => {
         await writeClipboard(SENTINEL);
-        const response = await inOptionsPage(
+        const response = await inOptionsPageWithin(
+            COPY_TIMEOUT_MS,
             (extra) => browser.runtime.sendMessage({ target: 'background', type: 'copy-tabs', ...extra }),
             message
         );
@@ -147,7 +226,16 @@ async function runTests() {
     };
 
     const diagnostics = await inOptionsPage(() => browser.runtime.sendMessage({ target: 'background', type: 'get-diagnostics' }));
-    console.log(`Background: ${diagnostics?.environment}; clipboard methods: ${diagnostics?.strategies?.join(', ')}`);
+    const offered = diagnostics?.strategies ?? [];
+    console.log(`Background: ${diagnostics?.environment}; clipboard methods: ${offered.join(', ')}`);
+    const majorVersion = Number(/\/(\d+)/.exec(browserVersion)?.[1]);
+    // Methods that this browser version may still lack count only if the browser has them.
+    const expectedStrategies = expected.strategies
+        .filter((name) => !(majorVersion < expected.since[name]) || offered.includes(name));
+    const [primary] = expectedStrategies;
+
+    // From here on, a failure is one of Tabbard in this browser, not one of the test setup.
+    setupStep = '';
 
     await check('Background runs in the expected environment', async () => {
         assert.equal(diagnostics?.environment, expected.environment,
@@ -155,29 +243,29 @@ async function runTests() {
             + 'The browser changed how it runs extension background scripts.');
     });
 
+    await check('Offers the expected clipboard methods', async () => {
+        assert.deepEqual(offered, expectedStrategies,
+            `The browser offers the clipboard methods ${quote(offered)}, not ${quote(expectedStrategies)}. `
+            + 'The browser changed which clipboard APIs extensions get. Tabbard copies with the first '
+            + 'method that works, so a missing one may go unnoticed until the others fail too.');
+    });
+
     let firstCopy;
     await check('Copies all tabs of all windows', async () => {
         firstCopy = await copy();
-        for (const page of pages) {
-            assert.ok(hasBlock(firstCopy.text, page), `The clipboard lacks "${page.title}" with its URL:\n${firstCopy.text}`);
-        }
-        assert.ok(!firstCopy.text.endsWith(EOL), 'The copied text ends with a line break.');
+        assertOneOf(firstCopy.text, allWindowsTexts());
     });
 
     await check('Uses the primary clipboard method', async () => {
         assert.ok(firstCopy, 'There is no copy to inspect.');
-        const primary = diagnostics?.strategies?.[0];
-        assert.ok(expected.primaryStrategies.includes(primary),
-            `The first clipboard method that the browser offers is "${primary}", not `
-            + `${expected.primaryStrategies.map((name) => `"${name}"`).join(' or ')}. `
-            + 'The browser changed which clipboard APIs extensions get.');
         assert.equal(firstCopy.response.strategy, primary,
-            `Copied through the "${firstCopy.response.strategy}" fallback because "${primary}" failed. `
-            + 'Users still get their copy, but the primary method stopped working in this browser.');
+            `Copied through "${firstCopy.response.strategy}", not through "${primary}". `
+            + 'Users still get their copy, but the primary method is missing or stopped working in this browser.');
+        assertPageMethod(firstCopy.response);
     });
 
     const selection = [pages[0], pages[2]];
-    const selectionText = selection.map(block).join(EOL + EOL);
+    const selectionText = textOf(selection);
 
     await check('Copies only the selected tabs', async () => {
         await highlight(selection.map((page) => page.url));
@@ -186,6 +274,14 @@ async function runTests() {
     });
 
     await check('Toolbar button title follows the selection', async () => {
+        // The titles describe the window that has the focus, which the second window took
+        // when it opened. A display without a window manager may need a moment to give it back.
+        await withDeadline(optionsPage.bringToFront(), TIMEOUT_MS, 'the options page to come to the front');
+        await poll('the window of the options page to get the focus', () => inOptionsPage(async () => {
+            const current = await browser.tabs.getCurrent();
+            await browser.windows.update(current.windowId, { focused: true });
+            return (await browser.windows.getLastFocused()).id === current.windowId;
+        }));
         await highlight(selection.map((page) => page.url));
         await poll(`the title "${TITLE_COPY_SELECTED}"`, async () => (await getActionTitle()) === TITLE_COPY_SELECTED);
         await highlight();
@@ -193,26 +289,53 @@ async function runTests() {
     });
 
     // Every fallback must work too, so that it's ready on the day the primary method breaks.
-    for (const strategy of diagnostics?.strategies ?? []) {
+    // A method that the browser no longer offers fails its check instead of dropping out of it.
+    for (const strategy of new Set([...expectedStrategies, ...offered])) {
         await check(`Clipboard method "${strategy}" works`, async () => {
+            assert.ok(offered.includes(strategy), `The browser does not offer "${strategy}" to Tabbard any more.`);
             await highlight(selection.map((page) => page.url));
             const { response, text } = await copy({ strategy });
             assert.equal(response.strategy, strategy);
             assert.equal(text, selectionText);
+            assertPageMethod(response);
         });
     }
     await highlight();
+
+    if (offered.includes('helper-tab')) {
+        await check('Copies made at the same time keep their order and leave out the helper tab', async () => {
+            await writeClipboard(SENTINEL);
+            const responses = await inOptionsPageWithin(2 * COPY_TIMEOUT_MS, () => {
+                const send = (extra) => browser.runtime.sendMessage({ target: 'background', type: 'copy-tabs', ...extra });
+                // The second copy starts as soon as the helper tab of the first one exists, so
+                // that tab is open while Tabbard reads the tabs for the second copy.
+                const second = new Promise((resolve) => {
+                    browser.tabs.onCreated.addListener(function onCreated() {
+                        browser.tabs.onCreated.removeListener(onCreated);
+                        resolve(send({}));
+                    });
+                });
+                return Promise.all([send({ strategy: 'helper-tab' }), second]);
+            });
+            for (const response of responses) {
+                assert.equal(response?.ok, true, `Tabbard reported a failed copy: ${response?.error ?? 'no response'}`);
+            }
+            // Both copies are done, so the clipboard must end up with the text of the second one.
+            const candidates = allWindowsTexts();
+            let text;
+            await poll('the clipboard to have the second copy', async () => {
+                text = await readClipboard();
+                return candidates.includes(text);
+            }).catch(() => {});
+            assertOneOf(text, candidates);
+        });
+    }
 
     await check('"Do not copy site titles" option', async () => {
         await setOption('#dontcopytitles', 'dontCopyTitles', true);
         try {
             const { text } = await copy();
-            const lines = text.split(EOL);
-            for (const page of pages) {
-                assert.ok(lines.includes(page.url), `The clipboard lacks the URL ${page.url}:\n${text}`);
-                assert.ok(!text.includes(page.title), `The clipboard contains the title "${page.title}":\n${text}`);
-            }
-            assert.ok(!text.endsWith(EOL), 'The copied text ends with a line break.');
+            assertOneOf(text, allWindowsTexts(false));
         } finally {
             await setOption('#dontcopytitles', 'dontCopyTitles', false);
         }
@@ -222,10 +345,7 @@ async function runTests() {
         await setOption('#copyonlycurrentwindow', 'copyOnlyCurrentWindow', true);
         try {
             const { text } = await copy();
-            for (const page of pages.slice(0, 3)) {
-                assert.ok(hasBlock(text, page), `The clipboard lacks "${page.title}":\n${text}`);
-            }
-            assert.ok(!text.includes(pages[3].url), `The clipboard contains a tab of another window:\n${text}`);
+            assert.equal(text, textOf(mainWindow));
         } finally {
             await setOption('#copyonlycurrentwindow', 'copyOnlyCurrentWindow', false);
         }
@@ -234,11 +354,9 @@ async function runTests() {
     if (args.browser === 'chrome') {
         await check('Toolbar button click copies the tabs', async () => {
             await writeClipboard(SENTINEL);
-            await extension.triggerAction(optionsPage);
-            const text = await waitForClipboardChange();
-            for (const page of pages) {
-                assert.ok(hasBlock(text, page), `The clipboard lacks "${page.title}":\n${text}`);
-            }
+            await withDeadline(extension.triggerAction(optionsPage), TIMEOUT_MS, 'the click on the toolbar button');
+            // A click gets no answer, so the clipboard has to wait as long as Tabbard may try.
+            assertOneOf(await waitForClipboardChange(COPY_TIMEOUT_MS), allWindowsTexts());
         });
     } else {
         results.push({ name: 'Toolbar button click copies the tabs', ok: null, details: 'Skipped: WebDriver BiDi cannot click extension buttons.' });
@@ -275,6 +393,33 @@ async function runTests() {
 }
 
 /**
+ * Checks which method clipboard.html used, if the copy went through that page.
+ * @param {{strategy: string, method?: string}} response - Tabbard's answer to a copy.
+ */
+function assertPageMethod(response) {
+    if (PAGE_STRATEGIES.includes(response.strategy)) {
+        assert.equal(response.method, EXPECTED_PAGE_METHOD,
+            `clipboard.html copied with "${response.method}", not with "${EXPECTED_PAGE_METHOD}". `
+            + `Users still get their copy, but "${EXPECTED_PAGE_METHOD}" stopped working in that page in this browser.`);
+    }
+}
+
+/**
+ * @param {string} text
+ * @param {string[]} candidates - Every text that is right.
+ */
+function assertOneOf(text, candidates) {
+    if (!candidates.includes(text)) {
+        // Shows the difference to the first candidate, which is as good as any other.
+        assert.equal(text, candidates[0]);
+    }
+}
+
+function quote(names) {
+    return names.length > 0 ? names.map((name) => `"${name}"`).join(', ') : 'none';
+}
+
+/**
  * Runs one check and records its outcome without stopping the run.
  * @param {string} name
  * @param {() => Promise<void>} fn
@@ -290,19 +435,33 @@ async function check(name, fn) {
     }
 }
 
+/**
+ * Prints the outcome, and writes it to the summary of the GitHub job.
+ * @returns {Promise<number>} The exit code.
+ */
 async function report() {
     const failed = results.filter((result) => result.ok === false).length;
-    console.log(`\n${failed === 0 ? 'All checks passed' : `${failed} check(s) failed`} in ${browserVersion}.`);
+    const setupFailed = results.some((result) => result.setup);
+    let outcome = `All checks passed in ${browserVersion}.`;
+    if (setupFailed) {
+        outcome = `The test could not be set up for ${browserVersion}. That says nothing about Tabbard, whose checks did not run.`;
+    } else if (failed > 0) {
+        outcome = `${failed} check(s) failed in ${browserVersion}.`;
+    }
+    console.log(`\n${outcome}`);
 
     if (process.env.GITHUB_STEP_SUMMARY) {
         const cell = (text) => text.replaceAll('|', '\\|').replaceAll('\r', '').replaceAll('\n', '<br>');
         const rows = results.map((result) => {
-            const status = result.ok === null ? '⚪ skipped' : result.ok ? '✅ pass' : '❌ fail';
+            const status = result.ok === null ? '⚪ skipped' : result.ok ? '✅ pass' : result.setup ? '⚠️ setup failed' : '❌ fail';
             return `| ${cell(result.name)} | ${status} | ${cell(result.details)} |`;
         });
         const summary = [
             `### Tabbard in ${browserVersion} (${args.browser} ${args.channel})`,
             '',
+            `Browser build: ${browserBuild}. Drivers: ${drivers}.`,
+            '',
+            ...(setupFailed ? [`⚠️ ${outcome}`, ''] : []),
             '| Check | Result | Details |',
             '|---|---|---|',
             ...rows,
@@ -310,6 +469,24 @@ async function report() {
             ''
         ];
         await appendFile(process.env.GITHUB_STEP_SUMMARY, summary.join('\n'));
+    }
+
+    if (setupFailed) {
+        return EXIT_SETUP_FAILED;
+    }
+    return failed === 0 && results.length > 0 ? 0 : EXIT_CHECK_FAILED;
+}
+
+/**
+ * @param {string} name - Name of an installed package.
+ * @returns {Promise<string>} Its version.
+ */
+async function packageVersion(name) {
+    try {
+        const file = path.join(EXTENSION_DIR, 'node_modules', ...name.split('/'), 'package.json');
+        return JSON.parse(await readFile(file, 'utf8')).version;
+    } catch {
+        return 'of an unknown version';
     }
 }
 
@@ -320,7 +497,8 @@ async function installBrowser(name, channel) {
         throw new Error('Browsers cannot be downloaded for this platform; pass --executable instead.');
     }
     const buildId = await resolveBuildId(browserType, platform, channel);
-    console.log(`Installing ${name} ${buildId} (${channel})…`);
+    browserBuild = `${name} ${buildId} (${channel})`;
+    console.log(`Installing ${browserBuild}…`);
     const installed = await install({
         browser: browserType,
         buildId,
@@ -379,16 +557,34 @@ function pageTitle(n) {
 }
 
 /**
- * Calls fn until it returns true.
+ * Rejects if the promise doesn't settle in time. What the promise stands for goes on, but
+ * the test no longer waits for it.
+ * @param {Promise<T>} promise
+ * @param {number} ms
+ * @param {string} what - Description for the timeout error.
+ * @returns {Promise<T>}
+ * @template T
+ */
+function withDeadline(promise, ms, what) {
+    let timer;
+    const timeout = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${Math.round(ms / 1000)} s waiting for ${what}.`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Calls fn until it returns true. A call that doesn't come back ends with the wait.
  * @param {string} what - Description for the timeout error.
  * @param {() => Promise<boolean>} fn
+ * @param {number} [timeoutMs]
  */
-async function poll(what, fn) {
-    const deadline = Date.now() + TIMEOUT_MS;
+async function poll(what, fn, timeoutMs = TIMEOUT_MS) {
+    const deadline = Date.now() + timeoutMs;
     let lastError;
-    while (Date.now() < deadline) {
+    for (let remaining = timeoutMs; remaining > 0; remaining = deadline - Date.now()) {
         try {
-            if (await fn()) {
+            if (await withDeadline(fn(), remaining, what)) {
                 return;
             }
         } catch (error) {
@@ -399,25 +595,32 @@ async function poll(what, fn) {
     throw new Error(`Timed out waiting for ${what}.${lastError ? ` Last error: ${describe(lastError)}` : ''}`);
 }
 
-async function waitForClipboardChange() {
+async function waitForClipboardChange(timeoutMs = TIMEOUT_MS) {
     let text = SENTINEL;
     await poll('the clipboard to change', async () => {
         text = await readClipboard();
         return text !== SENTINEL;
-    });
+    }, timeoutMs);
     return text;
 }
 
 async function readClipboard() {
-    switch (process.platform) {
-        case 'win32': {
-            const command = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))';
-            return (await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' })).stdout;
+    const [command, commandArgs] = {
+        win32: ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+            '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))']],
+        darwin: ['pbpaste', []]
+    }[process.platform] ?? ['xclip', ['-selection', 'clipboard', '-out', '-target', 'UTF8_STRING']];
+
+    try {
+        const options = { encoding: 'utf8', timeout: CLIPBOARD_TOOL_TIMEOUT_MS, killSignal: 'SIGKILL' };
+        return (await execFileAsync(command, commandArgs, options)).stdout;
+    } catch (error) {
+        if (error.killed) {
+            throw new Error(`${command} did not print the clipboard within ${CLIPBOARD_TOOL_TIMEOUT_MS / 1000} s and was stopped.`, { cause: error });
         }
-        case 'darwin':
-            return (await execFileAsync('pbpaste', [], { encoding: 'utf8' })).stdout;
-        default:
-            return (await execFileAsync('xclip', ['-selection', 'clipboard', '-out', '-target', 'UTF8_STRING'], { encoding: 'utf8' })).stdout;
+        const stderr = String(error.stderr ?? '').trim();
+        const status = error.signal ? `was stopped by ${error.signal}` : `exited with code ${error.code}`;
+        throw new Error(`${command} ${status}${stderr ? `: ${stderr}` : '.'}`, { cause: error });
     }
 }
 
@@ -429,10 +632,31 @@ function writeClipboard(text) {
 
     return new Promise((resolve, reject) => {
         // xclip keeps running in the background to serve the clipboard, so this waits for the
-        // foreground process to exit rather than for its output streams to close.
+        // foreground process to exit rather than for its output streams to close. For the same
+        // reason the streams are not read: the background process would keep them open.
         const child = spawn(command, commandArgs, { stdio: ['pipe', 'ignore', 'ignore'] });
-        child.once('error', reject);
-        child.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exited with code ${code}.`))));
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`${command} did not take the text for the clipboard within ${CLIPBOARD_TOOL_TIMEOUT_MS / 1000} s and was stopped.`));
+        }, CLIPBOARD_TOOL_TIMEOUT_MS);
+        const finish = (error) => {
+            clearTimeout(timer);
+            if (error) {
+                reject(error);
+            } else {
+                resolve();
+            }
+        };
+        child.once('error', finish);
+        child.once('exit', (code, signal) => {
+            if (code === 0) {
+                finish();
+            } else {
+                finish(new Error(signal ? `${command} was stopped by ${signal}.` : `${command} exited with code ${code}.`));
+            }
+        });
+        // A tool that exits early closes its input. Its exit code tells what happened.
+        child.stdin.on('error', () => {});
         child.stdin.end(text);
     });
 }
