@@ -156,6 +156,85 @@ describe('Copies finish in the order of the clicks (finding 1)', () => {
         });
     }
 
+    test('an unsaved failure does not prevent dismissing the next record before its save replies', async () => {
+        const { world, main } = createWorld();
+        const page = world.openOptionsPage(main.id);
+        world.fail('storage.local.set', 'The disk is full.');
+        world.fail('windows.getAll', 'First failure.');
+        world.clickAction(main.tabs[0]);
+        await settle();
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_UNSAVED);
+
+        const saving = world.hold('storage.local.set');
+        world.fail('windows.getAll', 'Second failure.');
+        world.clickAction(main.tabs[0]);
+        await saving.called;
+        await world.clock.advance(2_000);
+        assert.equal(page.element('problem').hidden, false);
+        assert.equal(world.storage.lastError.message, 'Second failure.');
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+
+        page.click('problem-dismiss');
+        await settle();
+        assert.equal(world.action.badgeText, '');
+        await saving.release();
+
+        assert.equal(world.storage.lastError, undefined);
+        assert.equal(page.element('problem').hidden, true);
+        assert.equal(world.action.badgeText, '');
+        assert.equal(world.action.title, TITLE_COPY_ALL);
+    });
+
+    for (const [delay, holdWrite, holdRead] of [
+        ['reply', false, false],
+        ['write before the storage snapshot', true, true],
+        ['write after the storage snapshot', true, false]
+    ]) {
+        test(`a late save ${delay} cannot undo a dismissal while it is being checked`, async () => {
+            const { world, main } = createWorld();
+            const page = world.openOptionsPage(main.id);
+            const saving = world.hold('storage.local.set', { before: holdWrite });
+            world.fail('windows.getAll', 'First failure.');
+            world.clickAction(main.tabs[0]);
+            await world.clock.advance(2_000);
+            world.fail('windows.getAll', 'Second failure.');
+            world.clickAction(main.tabs[0]);
+            await settle();
+            assert.equal(world.storage.lastError.message, 'Second failure.');
+
+            const checking = world.hold('storage.local.get', { before: holdRead });
+            page.click('problem-dismiss');
+            await checking.called;
+            await saving.release();
+            await checking.release();
+
+            assert.equal(world.storage.lastError, undefined);
+            assert.equal(page.element('problem').hidden, true);
+            assert.equal(world.action.badgeText, '');
+            assert.equal(world.action.title, TITLE_COPY_ALL);
+        });
+    }
+
+    test('a delayed dismissal notification cannot cancel the next save', async () => {
+        const { world, main } = createWorld({ storageEventsAfterReply: true });
+        const page = world.openOptionsPage(main.id);
+        world.fail('windows.getAll', 'First failure.');
+        world.clickAction(main.tabs[0]);
+        await settle();
+
+        const saving = world.hold('storage.local.set', { before: true });
+        page.click('problem-dismiss');
+        world.fail('windows.getAll', 'Second failure.');
+        world.clickAction(main.tabs[0]);
+        await saving.called;
+        await settle();
+        await saving.release();
+
+        assert.equal(world.storage.lastError.message, 'Second failure.');
+        assert.equal(page.element('problem').hidden, false);
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+    });
+
     test('a stalled removal cannot erase the failure of the next copy', async () => {
         const { world, main } = createWorld({}, (browser) => {
             browser.storage.lastError = EARLIER_FAILURE;
@@ -738,6 +817,12 @@ describe('The error badge follows the last copy (finding 7)', () => {
 
         assert.deepEqual(world.storage.lastError, EARLIER_FAILURE);
         assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+
+        const page = world.openOptionsPage(main.id);
+        await settle();
+        page.click('problem-dismiss');
+        await settle();
+        assert.equal(world.action.badgeText, '');
     });
 
     test('a saved failure is cleared by the next copy', async () => {
