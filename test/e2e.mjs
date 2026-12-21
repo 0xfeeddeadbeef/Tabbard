@@ -274,9 +274,15 @@ async function runTests() {
     });
 
     await check('Toolbar button title follows the selection', async () => {
+        // Reset the previous selection. Firefox rejects bringToFront() on privileged
+        // extension pages, so select the options tab through the tabs API instead.
+        if (args.browser === 'firefox') {
+            await highlight();
+        } else {
+            await withDeadline(optionsPage.bringToFront(), TIMEOUT_MS, 'the options page to come to the front');
+        }
         // The titles describe the window that has the focus, which the second window took
         // when it opened. A display without a window manager may need a moment to give it back.
-        await withDeadline(optionsPage.bringToFront(), TIMEOUT_MS, 'the options page to come to the front');
         await poll('the window of the options page to get the focus', () => inOptionsPage(async () => {
             const current = await browser.tabs.getCurrent();
             await browser.windows.update(current.windowId, { focused: true });
