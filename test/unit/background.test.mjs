@@ -116,6 +116,97 @@ describe('Copies finish in the order of the clicks (finding 1)', () => {
         assert.equal(world.action.badgeText, '!');
     });
 
+    test('a stalled save cannot block the next copy or bring back its error afterwards', async () => {
+        const { world, main } = createWorld();
+        const saving = world.hold('storage.local.set', { before: true });
+        breakClipboard(world);
+        world.clickAction(main.tabs[0]);
+        await saving.called;
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(2_000);
+
+        assert.equal(world.clipboard.text, textOf(world, world.allTabs));
+        await saving.release();
+        assert.equal(world.storage.lastError, undefined);
+        assert.deepEqual(world.action.badgeTexts, ['!', '']);
+        assert.equal(world.action.title, TITLE_COPY_ALL);
+    });
+
+    for (const newer of [false, true]) {
+        test(`a late save reply cannot undo dismissal of ${newer ? 'a newer' : 'its own'} failure`, async () => {
+            const { world, main } = createWorld();
+            const page = world.openOptionsPage(main.id);
+            const saving = world.hold('storage.local.set');
+            world.fail('windows.getAll', 'First failure.');
+            world.clickAction(main.tabs[0]);
+            await world.clock.advance(2_000);
+            if (newer) {
+                world.fail('windows.getAll', 'Second failure.');
+                world.clickAction(main.tabs[0]);
+                await settle();
+            }
+            assert.equal(world.storage.lastError.message, newer ? 'Second failure.' : 'First failure.');
+
+            page.click('problem-dismiss');
+            await settle();
+            await saving.release();
+            assert.equal(world.storage.lastError, undefined);
+            assert.equal(world.action.badgeText, '');
+            assert.equal(page.element('problem').hidden, true);
+        });
+    }
+
+    test('a stalled removal cannot erase the failure of the next copy', async () => {
+        const { world, main } = createWorld({}, (browser) => {
+            browser.storage.lastError = EARLIER_FAILURE;
+        });
+        const removal = world.hold('storage.local.remove', { before: true });
+        world.clickAction(main.tabs[0]);
+        await removal.called;
+        breakClipboard(world);
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(2_000);
+
+        assert.match(world.storage.lastError.message, /^Every clipboard method failed/);
+        await removal.release();
+        assert.match(world.storage.lastError.message, /^Every clipboard method failed/);
+        assert.equal(world.action.badgeText, '!');
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+    });
+
+    test('a stalled failure lookup after a storage error cannot block the next copy', async () => {
+        const { world, main } = createWorld();
+        world.fail('storage.local.get', 'Could not read the settings.');
+        world.fail('storage.local.set', 'Could not save the failure.');
+        const lookup = world.hold('storage.local.get');
+        world.clickAction(main.tabs[0]);
+        await lookup.called;
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(2_000);
+
+        assert.equal(world.clipboard.text, textOf(world, world.allTabs));
+        await lookup.release();
+        assert.equal(world.action.badgeText, '');
+    });
+
+    for (const call of ['tabs.query', 'action.setBadgeText', 'action.setTitle']) {
+        test(`a stalled ${call} while showing a failure cannot undo or block the next success`, async () => {
+            const { world, main } = createWorld({ storageEventsAfterReply: true });
+            world.pass('tabs.query'); // The highlighted tabs for the first copy.
+            const refresh = world.hold(call, { before: true });
+            breakClipboard(world);
+            world.clickAction(main.tabs[0]);
+            await refresh.called;
+            world.clickAction(main.tabs[0]);
+            await world.clock.advance(2_000);
+
+            assert.equal(world.clipboard.text, textOf(world, world.allTabs));
+            await refresh.release();
+            assert.equal(world.action.badgeText, '');
+            assert.equal(world.action.title, TITLE_COPY_ALL);
+        });
+    }
+
     test('a copy that fails to read the tabs waits for its turn, and the next copy still runs', async () => {
         const { world, main } = createWorld();
         const selection = [main.tabs[1], main.tabs[2]];
@@ -728,6 +819,50 @@ describe('The error badge follows the last copy (finding 7)', () => {
         assert.deepEqual(world.action.badgeTexts, ['!', '', '!']);
         assert.equal(world.action.title, TITLE_COPY_ALL + HINT_UNSAVED);
     });
+
+    test('late save and removal events together do not hide a newer unsaved failure', async () => {
+        const { world, main } = createWorld({ storageEventsAfterReply: true });
+        world.fail('windows.getAll', 'First failure.');
+        world.pass('windows.getAll');
+        world.fail('windows.getAll', 'Last failure.');
+        world.pass('storage.local.set');
+        world.fail('storage.local.set', 'The disk is full.');
+
+        world.clickAction(main.tabs[0]);
+        world.clickAction(main.tabs[0]);
+        world.clickAction(main.tabs[0]);
+        await settle();
+
+        assert.equal(world.storage.lastError, undefined);
+        assert.deepEqual(world.action.badgeTexts, ['!', '', '!']);
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_UNSAVED);
+    });
+
+    for (const failing of [true, false]) {
+        test(`a rejected badge ${failing ? 'update' : 'clear'} is retried on the next identical outcome`, async () => {
+            const { world, main } = createWorld();
+            if (!failing) {
+                breakClipboard(world);
+                world.clickAction(main.tabs[0]);
+                await settle();
+            }
+            const copy = async () => {
+                if (failing) {
+                    breakClipboard(world);
+                }
+                world.clickAction(main.tabs[0]);
+                await settle();
+            };
+            world.fail('action.setBadgeText', 'Toolbar unavailable.', Infinity);
+            await copy();
+            assert.equal(world.action.badgeText, failing ? '' : '!');
+
+            world.repair('action.setBadgeText');
+            await copy();
+            assert.equal(world.action.badgeText, failing ? '!' : '');
+            assert.equal(world.action.title, TITLE_COPY_ALL + (failing ? HINT_SAVED : ''));
+        });
+    }
 
     test('a record whose details change updates neither the badge nor the titles again', async () => {
         const { world, main } = createWorld();

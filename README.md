@@ -24,7 +24,9 @@ What gets copied:
 
 Each tab is copied as its title followed by its URL on the next line, with an empty line between tabs. Lines end with CRLF on Windows and LF elsewhere. A tab that has no address yet, for example because it is still opening, is left out.
 
-If copying fails, the toolbar button shows a red **!** badge, and its tooltip points to the options page. That includes a copy for which no tab had an address: the clipboard then keeps what it had. The options page shows what went wrong and offers a **Report this problem on GitHub** link. Opening that link sends the technical details shown on the options page to GitHub to fill in a new issue, and the issue is published only if you submit it. Tabbard doesn't add your tabs' titles or addresses to those details, but they include the browser's error messages word for word. Click the button again to retry; the badge disappears after the next successful copy.
+If copying fails, the toolbar button shows a red **!** badge. That includes a copy for which no tab had an address: the clipboard then keeps what it had. Click the button again to retry; the badge disappears after the next successful copy. If Tabbard can't save the error and has no earlier report to show, the tooltip says so instead of pointing to the options page.
+
+The options page shows the last saved error and offers a **Report this problem on GitHub** link. Opening that link sends the technical details shown on the options page to GitHub to fill in a new issue, and the issue is published only if you submit it. Tabbard doesn't add your tabs' titles or addresses to those details, but they include the browser's error messages word for word.
 
 ## Options
 
@@ -62,7 +64,7 @@ npm run test:e2e -- --browser firefox --channel nightly
 
 The unit tests in [test/unit](test/unit) run `background.js`, `clipboard.js` and `options.js` in Node against a simulated browser, in which each test decides when a browser call answers or fails. They cover the timing and the errors that a real browser produces only by chance, such as two quick clicks, a clipboard method that hangs or a full disk.
 
-The end-to-end test downloads the browser into `~/.cache/tabbard-browsers`, opens a visible window and overwrites the clipboard, so leave the computer alone while it runs. On Linux it needs an X server, such as `xvfb-run`, and `xclip`. Run `node test/e2e.mjs` without arguments to see its options. It exits with 1 if a check failed, and with 3 if it couldn't start the browser or load Tabbard into it, which says nothing about Tabbard itself.
+The end-to-end test downloads the browser into `~/.cache/tabbard-browsers`, opens a visible window and overwrites the clipboard, so leave the computer alone while it runs. On Linux it needs an X server, such as `xvfb-run`, and `xclip`. Run `node test/e2e.mjs` without arguments to see its options. It exits with 1 if a check failed, including when the options page never enables its controls or the background script doesn't answer. Exit code 3 means the test setup failed, for example because the browser couldn't start or load Tabbard.
 
 ### Expected warnings
 

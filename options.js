@@ -54,6 +54,8 @@ const problem = {
 
 // What storage holds for each option, as far as this page knows.
 const saved = { ...DEFAULT_OPTIONS };
+// A change in another page can supersede an in-flight recovery read without a local edit.
+const storageChanges = { dontCopyTitles: 0, copyOnlyCurrentWindow: 0 };
 // Counts the user's changes to each option, so that a failed save knows whether a newer
 // change has replaced it.
 const edits = { dontCopyTitles: 0, copyOnlyCurrentWindow: 0 };
@@ -100,6 +102,7 @@ async function restoreOptions() {
         }
         for (const [key, checkbox] of Object.entries(checkboxes)) {
             if (key in changes) {
+                storageChanges[key] += 1;
                 saved[key] = Boolean(changes[key].newValue ?? DEFAULT_OPTIONS[key]);
                 checkbox.checked = saved[key];
             }
@@ -120,25 +123,29 @@ async function restoreOptions() {
 async function saveOption(key, checkbox) {
     edits[key] += 1;
     const edit = edits[key];
-    const value = checkbox.checked;
     try {
-        await browser.storage.local.set({ [key]: value });
+        await browser.storage.local.set({ [key]: checkbox.checked });
     } catch (error) {
         console.error(error);
         if (edit !== edits[key]) {
             return; // The user has changed the option again, and that change decides now.
         }
         // Not simply the value from before the click: another options page may have changed it.
-        const stored = await browser.storage.local.get({ [key]: DEFAULT_OPTIONS[key] }).catch(() => ({ [key]: saved[key] }));
+        const revision = storageChanges[key];
+        const stored = await browser.storage.local.get({ [key]: DEFAULT_OPTIONS[key] }).catch((readError) => {
+            console.error(readError);
+        });
         if (edit !== edits[key]) {
             return;
         }
-        saved[key] = Boolean(stored[key]);
+        if (stored && revision === storageChanges[key]) {
+            saved[key] = Boolean(stored[key]);
+        }
         checkbox.checked = saved[key];
         showStatus(`Tabbard could not save that setting. The checkbox shows the setting that is in use. (${describe(error)})`);
         return;
     }
-    saved[key] = value;
+    // Only storage.onChanged knows the order in which successful saves took effect.
     if (edit === edits[key]) {
         showStatus('');
     }

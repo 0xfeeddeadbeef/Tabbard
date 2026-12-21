@@ -91,7 +91,7 @@ if (!Object.hasOwn(EXPECTED, args.browser ?? '')) {
 
 const expected = EXPECTED[args.browser];
 const results = [];
-// What the test is doing to get ready. Empty once Tabbard runs and its checks have begun.
+// What the test is doing to get ready. Empty while checking Tabbard itself.
 let setupStep = 'reading the versions of the browser drivers';
 let instance;
 let server;
@@ -140,6 +140,7 @@ async function runTests() {
     // Firefox sends no WebDriver BiDi load events for extension pages (bug 1755014), so the
     // navigation must not wait for them; waitForSelector() waits for the page instead.
     await withDeadline(optionsPage.goto(optionsUrl, args.browser === 'firefox' ? { waitUntil: [] } : {}), TIMEOUT_MS, 'the options page');
+    setupStep = ''; // Enabling the checkbox is the job of options.js.
     await optionsPage.waitForSelector('#dontcopytitles:not([disabled])', { timeout: TIMEOUT_MS });
     // Nothing that the page is asked to do may take forever, or the run would hang instead of failing.
     const inOptionsPageWithin = (ms, fn, ...fnArgs) => withDeadline(optionsPage.evaluate(fn, ...fnArgs), ms, 'the options page to answer');
@@ -225,6 +226,8 @@ async function runTests() {
         return { response, text: await waitForClipboardChange() };
     };
 
+    // Answering the diagnostics request is the first check of background.js.
+    setupStep = '';
     const diagnostics = await inOptionsPage(() => browser.runtime.sendMessage({ target: 'background', type: 'get-diagnostics' }));
     const offered = diagnostics?.strategies ?? [];
     console.log(`Background: ${diagnostics?.environment}; clipboard methods: ${offered.join(', ')}`);
@@ -233,9 +236,6 @@ async function runTests() {
     const expectedStrategies = expected.strategies
         .filter((name) => !(majorVersion < expected.since[name]) || offered.includes(name));
     const [primary] = expectedStrategies;
-
-    // From here on, a failure is one of Tabbard in this browser, not one of the test setup.
-    setupStep = '';
 
     await check('Background runs in the expected environment', async () => {
         assert.equal(diagnostics?.environment, expected.environment,
@@ -306,19 +306,20 @@ async function runTests() {
             assertPageMethod(response);
         });
     }
-    await highlight();
 
     if (offered.includes('helper-tab')) {
         await check('Copies made at the same time keep their order and leave out the helper tab', async () => {
+            await highlight(selection.map((page) => page.url));
             await writeClipboard(SENTINEL);
-            const responses = await inOptionsPageWithin(2 * COPY_TIMEOUT_MS, () => {
+            const responses = await inOptionsPageWithin(2 * COPY_TIMEOUT_MS, async () => {
+                const { windowId, index } = await browser.tabs.getCurrent();
                 const send = (extra) => browser.runtime.sendMessage({ target: 'background', type: 'copy-tabs', ...extra });
-                // The second copy starts as soon as the helper tab of the first one exists, so
-                // that tab is open while Tabbard reads the tabs for the second copy.
+                // The helper opens only after the first copy has captured the selection.
+                // Clear it then, so only the second copy can put all tabs on the clipboard.
                 const second = new Promise((resolve) => {
                     browser.tabs.onCreated.addListener(function onCreated() {
                         browser.tabs.onCreated.removeListener(onCreated);
-                        resolve(send({}));
+                        resolve(browser.tabs.highlight({ windowId, tabs: [index] }).then(() => send({})));
                     });
                 });
                 return Promise.all([send({ strategy: 'helper-tab' }), second]);
@@ -336,6 +337,7 @@ async function runTests() {
             assertOneOf(text, candidates);
         });
     }
+    await highlight();
 
     await check('"Copy URLs only" option', async () => {
         await setOption('#dontcopytitles', 'dontCopyTitles', true);
