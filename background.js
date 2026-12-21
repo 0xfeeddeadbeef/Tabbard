@@ -172,18 +172,30 @@ listen(browser.storage?.onChanged, 'storage.onChanged', (changes, areaName) => {
     if (areaName !== 'local' || !('lastError' in changes)) {
         return;
     }
-    // An unsaved failure has no record. Neither a save nor a removal can describe it.
-    if (failure === FAILURE_UNSAVED) {
-        return;
-    }
-    if (changes.lastError.newValue !== undefined) {
-        // Only this script saves failures. The record can already be visible in the
-        // options page while its write is still waiting for an answer.
-        if (errorUpdate?.record) {
+    const { oldValue, newValue } = changes.lastError;
+    const update = errorUpdate;
+    if (newValue !== undefined) {
+        // A save can take effect before its reply, even after we gave up waiting for it.
+        if (update?.record && newValue?.id === update.record.id) {
+            update.observed = true;
             showFailure(FAILURE_SAVED).catch(console.error);
         }
-    } else if (failure !== FAILURE_NONE) {
-        checkDismissal().catch(console.error);
+        return;
+    }
+    // An older removal must not cancel a pending save. If the save was rejected,
+    // the options page can still dismiss the previous record.
+    const couldBeDismissal = update?.record && !update.rejected
+        ? oldValue?.id === update.record.id
+        : failure === FAILURE_SAVED || failure === undefined;
+    if (!couldBeDismissal) {
+        return;
+    }
+    const checking = checkDismissal().catch(console.error);
+    if (update) {
+        update.dismissal = checking;
+        if (update.record === null) {
+            update.observed = true;
+        }
     }
 });
 
@@ -973,14 +985,15 @@ async function sendToClipboardPage(text, session, attempt) {
 }
 
 /**
- * A removal notification may be older than the most recent save. Only accept it if
- * the record is still gone and no copy updated it during the read.
+ * A removal notification may be older than the most recent save. A different record
+ * from a late write doesn't mean the dismissed one is back.
  */
 async function checkDismissal() {
     const update = errorUpdate;
     const { lastError } = await withTimeout(browser.storage.local.get({ lastError: null }),
         BOOKKEEPING_TIMEOUT_MS, 'Timed out checking whether the copy error was dismissed.');
-    if (update === errorUpdate && lastError === null && failure !== FAILURE_UNSAVED) {
+    const replacedByOlderWrite = update?.record && !update.rejected && lastError?.id !== update.record.id;
+    if (update === errorUpdate && (lastError === null || replacedByOlderWrite)) {
         errorUpdate = { record: null };
         await showFailure(FAILURE_NONE);
     }
@@ -991,19 +1004,33 @@ async function checkDismissal() {
  * @param {object | null} record - Null to remove the record.
  */
 async function writeErrorRecord(record) {
-    const update = { record };
+    // If onChanged already reported the write, only its reply can be late. There's
+    // nothing to repair, even if another copy or a dismissal has superseded it.
+    const update = { record, observed: false, rejected: false };
     errorUpdate = update;
     const writing = record === null
         ? browser.storage.local.remove('lastError')
         : browser.storage.local.set({ lastError: record });
-    const done = writing.then(() => {
+    const done = writing.then(async () => {
         if (errorUpdate === update) {
             // Also runs if this write succeeded after the timeout. The toolbar needn't
             // delay the next copy, and a failure to update it isn't a storage failure.
             showFailure(record === null ? FAILURE_NONE : FAILURE_SAVED).catch(console.error);
-        } else if (errorUpdate.record !== record) {
+        } else if (!update.observed && errorUpdate.record !== record) {
+            // Don't replay a newer save while its dismissal is being checked. A late
+            // removal, on the other hand, can itself be the reason for that check.
+            const latest = errorUpdate;
+            if (record && latest.dismissal) {
+                await latest.dismissal;
+                if (latest !== errorUpdate && errorUpdate.record) {
+                    return; // A new save already followed the late write.
+                }
+            }
             writeErrorRecord(errorUpdate.record).catch(console.error);
         }
+    }, (error) => {
+        update.rejected = true;
+        throw error;
     });
     await withTimeout(done, BOOKKEEPING_TIMEOUT_MS, 'Timed out updating the copy error record.');
 }
@@ -1021,6 +1048,7 @@ async function recordCopyError(error) {
         withTimeout(describePlatform(), BOOKKEEPING_TIMEOUT_MS, 'Timed out.').catch(() => 'unknown')
     ]);
     const lastError = {
+        id: crypto.randomUUID(),
         time: new Date().toISOString(),
         message: describeError(error),
         extensionVersion: browser.runtime.getManifest().version,
