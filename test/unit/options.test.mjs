@@ -117,6 +117,43 @@ describe('Settings that could not be loaded or saved (finding 8)', () => {
         await assertCopyMatchesCheckbox(world, page, main);
     });
 
+    test('a recovery read cannot undo a newer storage event for the same setting', async () => {
+        const { world, main, other, page } = await openOptions();
+        const elsewhere = world.openOptionsPage(other.id);
+        await settle();
+        world.fail('options.storage.local.set', 'The disk is full.');
+        const recovery = world.hold('options.storage.local.get');
+        page.toggle(CURRENT_WINDOW);
+        await recovery.called;
+
+        elsewhere.toggle(CURRENT_WINDOW);
+        await settle();
+        await recovery.release();
+
+        assert.equal(page.element(CURRENT_WINDOW).checked, true);
+        assert.equal(page.element('status').hidden, false);
+        await assertCopyMatchesCheckbox(world, page, main);
+    });
+
+    test('a late save reply cannot replace the last known setting used when recovery fails', async () => {
+        const { world, main, other, page } = await openOptions();
+        const elsewhere = world.openOptionsPage(other.id);
+        await settle();
+        const saving = world.hold('options.storage.local.set');
+        page.toggle(CURRENT_WINDOW);
+        await saving.called;
+        elsewhere.toggle(CURRENT_WINDOW);
+        await saving.release();
+
+        world.fail('options.storage.local.set', 'Storage is broken.');
+        world.fail('options.storage.local.get', 'Storage is broken.');
+        page.toggle(CURRENT_WINDOW);
+        await settle();
+
+        assert.equal(page.element(CURRENT_WINDOW).checked, false);
+        await assertCopyMatchesCheckbox(world, page, main);
+    });
+
     test('a setting that could not be saved or read again shows what this page knew last', async () => {
         const { world, page } = await openOptions((browser) => {
             browser.storage.copyOnlyCurrentWindow = true;

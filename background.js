@@ -54,8 +54,8 @@ const ERROR_BADGE_COLOR = '#d93025';
 const STRATEGY_TIMEOUT_MS = 10_000;
 // Strategies that open a page need time to load it before they can copy.
 const PAGE_STRATEGY_TIMEOUT_MS = 25_000;
-// The browser and platform names only add detail to a failure record, so they may not hold up the next copy.
-const DIAGNOSTICS_TIMEOUT_MS = 2_000;
+// Neither gathering diagnostics nor saving and showing the outcome may hold up the next copy indefinitely.
+const BOOKKEEPING_TIMEOUT_MS = 2_000;
 const ENVIRONMENT = typeof document === 'undefined' ? 'service worker' : 'document';
 
 // What the toolbar button says about the last copy.
@@ -126,6 +126,8 @@ let lastMenuTitle;
 let lastActionTitle;
 let failure; // One of the FAILURE_ values, or undefined until it is read or set.
 let failureRead; // The read in progress, shared by the title updates that wait for it.
+let errorUpdate; // Latest request to save, clear or dismiss a failure, including a write still in progress.
+let presentation = Promise.resolve(); // Shared while showing `failure`; cleared if the update fails.
 let focusedWindowId; // Window whose selection the titles describe, or undefined until known.
 let titleUpdate = 0; // Number of the newest title update. Older ones that finish later are dropped.
 let lineBreak;
@@ -137,6 +139,10 @@ let offscreenSteps = Promise.resolve();
 const clipboardPageWaiters = new Map();
 // Tabs opened by writeViaHelperTab(). Browsers don't reuse tab IDs, so the IDs are kept.
 const helperTabIds = new Set();
+
+const writeBadgeText = latestWriter((text) => browser.action.setBadgeText({ text }), 'updating the badge');
+const writeActionTitle = latestWriter((title) => browser.action.setTitle({ title }), 'updating the toolbar title');
+const writeMenuTitle = latestWriter((title) => callMenus('update', MENU_ITEM_ID, { title }), 'updating the menu title');
 
 // Listeners are registered synchronously at the top level, so that their events can start
 // the background context. The toolbar button goes first, and a missing optional API only
@@ -166,13 +172,19 @@ listen(browser.storage?.onChanged, 'storage.onChanged', (changes, areaName) => {
     if (areaName !== 'local' || !('lastError' in changes)) {
         return;
     }
-    const saved = changes.lastError.newValue !== undefined;
-    // An unsaved failure has no record that could be removed. This removal is an older one
-    // whose event arrives late, and it must not hide the newer failure.
-    if (!saved && failure === FAILURE_UNSAVED) {
+    // An unsaved failure has no record. Neither a save nor a removal can describe it.
+    if (failure === FAILURE_UNSAVED) {
         return;
     }
-    showFailure(saved ? FAILURE_SAVED : FAILURE_NONE).catch(console.error);
+    if (changes.lastError.newValue !== undefined) {
+        // Only this script saves failures. The record can already be visible in the
+        // options page while its write is still waiting for an answer.
+        if (errorUpdate?.record) {
+            showFailure(FAILURE_SAVED).catch(console.error);
+        }
+    } else if (failure !== FAILURE_NONE) {
+        checkDismissal().catch(console.error);
+    }
 });
 
 // The titles describe the selection of the focused window, which changes with the window.
@@ -270,8 +282,7 @@ async function initialize({ createMenu }) {
             console.error('Tabbard could not create its context menu item.', error);
         });
     }
-    const { lastError } = await browser.storage.local.get({ lastError: null });
-    await showFailure(lastError === null ? FAILURE_NONE : FAILURE_SAVED, { force: true });
+    await showFailure(await getFailure(), { force: true });
 }
 
 /**
@@ -373,7 +384,8 @@ async function refreshTitles() {
     const windowQuery = focusedWindowId === undefined ? { lastFocusedWindow: true } : { windowId: focusedWindowId };
     let highlighted;
     try {
-        highlighted = await browser.tabs.query({ ...windowQuery, highlighted: true });
+        highlighted = await withTimeout(browser.tabs.query({ ...windowQuery, highlighted: true }),
+            BOOKKEEPING_TIMEOUT_MS, 'Timed out reading the selection for the toolbar title.');
     } catch (error) {
         if (update === titleUpdate) {
             focusedWindowId = undefined; // The window may be gone. Ask for the focused one next time.
@@ -407,7 +419,7 @@ async function setTitles(selectionTitle, update) {
 
     if (menus && selectionTitle !== lastMenuTitle) {
         lastMenuTitle = selectionTitle;
-        updates.push(callMenus('update', MENU_ITEM_ID, { title: selectionTitle }).catch((error) => {
+        updates.push(writeMenuTitle(selectionTitle).catch((error) => {
             if (lastMenuTitle === selectionTitle) {
                 lastMenuTitle = undefined; // Retry on the next event.
             }
@@ -416,7 +428,7 @@ async function setTitles(selectionTitle, update) {
     }
     if (actionTitle !== lastActionTitle) {
         lastActionTitle = actionTitle;
-        updates.push(browser.action.setTitle({ title: actionTitle }).catch((error) => {
+        updates.push(writeActionTitle(actionTitle).catch((error) => {
             if (lastActionTitle === actionTitle) {
                 lastActionTitle = undefined; // Retry on the next event.
             }
@@ -448,6 +460,9 @@ async function readStorage(defaults) {
         } else {
             failure = badgeText === ERROR_BADGE_TEXT ? FAILURE_UNSAVED : FAILURE_NONE;
         }
+        if (failure === FAILURE_SAVED && badgeText !== ERROR_BADGE_TEXT) {
+            presentation = undefined; // A previous background context didn't get the badge onto the button.
+        }
     }
     return stored;
 }
@@ -458,7 +473,7 @@ async function readStorage(defaults) {
  */
 async function getFailure() {
     if (failure === undefined) {
-        failureRead ??= readStorage({}).finally(() => {
+        failureRead ??= withTimeout(readStorage({}), BOOKKEEPING_TIMEOUT_MS, 'Timed out reading the copy error.').finally(() => {
             failureRead = undefined;
         });
         await failureRead;
@@ -478,17 +493,28 @@ async function showFailure(next, { force = false } = {}) {
     if (force) {
         lastMenuTitle = undefined;
         lastActionTitle = undefined;
-    } else if (next === failure) {
+    } else if (next === failure && presentation) {
+        await presentation;
         return;
     }
     failure = next;
     const badge = next === FAILURE_NONE
-        ? browser.action.setBadgeText({ text: '' })
+        ? writeBadgeText('')
         : Promise.all([
-            browser.action.setBadgeBackgroundColor({ color: ERROR_BADGE_COLOR }),
-            browser.action.setBadgeText({ text: ERROR_BADGE_TEXT })
+            withTimeout(browser.action.setBadgeBackgroundColor({ color: ERROR_BADGE_COLOR }),
+                BOOKKEEPING_TIMEOUT_MS, 'Timed out setting the badge color.'),
+            writeBadgeText(ERROR_BADGE_TEXT)
         ]);
-    await Promise.all([badge, refreshTitles()]);
+    const update = Promise.all([badge, refreshTitles()]);
+    presentation = update;
+    try {
+        await update;
+    } catch (error) {
+        if (presentation === update) {
+            presentation = undefined; // Retry even if the next copy has the same outcome.
+        }
+        throw error;
+    }
 }
 
 /**
@@ -741,6 +767,27 @@ function withTimeout(promise, ms, message) {
 }
 
 /**
+ * The browser can't cancel a write that times out. If it finishes after a newer write
+ * has started, put the newest value back without making the copy queue wait for it.
+ * @param {(value: T) => Promise<void>} write
+ * @param {string} description
+ * @returns {(value: T) => Promise<void>}
+ * @template T
+ */
+function latestWriter(write, description) {
+    let latest;
+    return async function update(value) {
+        latest = value;
+        const done = write(value).then(() => {
+            if (value !== latest) {
+                update(latest).catch(console.error);
+            }
+        });
+        await withTimeout(done, BOOKKEEPING_TIMEOUT_MS, `Timed out ${description}.`);
+    };
+}
+
+/**
  * Copies with the Clipboard API of this context.
  * @param {string} text
  * @param {Attempt} attempt
@@ -926,6 +973,42 @@ async function sendToClipboardPage(text, session, attempt) {
 }
 
 /**
+ * A removal notification may be older than the most recent save. Only accept it if
+ * the record is still gone and no copy updated it during the read.
+ */
+async function checkDismissal() {
+    const update = errorUpdate;
+    const { lastError } = await withTimeout(browser.storage.local.get({ lastError: null }),
+        BOOKKEEPING_TIMEOUT_MS, 'Timed out checking whether the copy error was dismissed.');
+    if (update === errorUpdate && lastError === null && failure !== FAILURE_UNSAVED) {
+        errorUpdate = { record: null };
+        await showFailure(FAILURE_NONE);
+    }
+}
+
+/**
+ * A late save or removal must respect both later copies and dismissals in the options page.
+ * @param {object | null} record - Null to remove the record.
+ */
+async function writeErrorRecord(record) {
+    const update = { record };
+    errorUpdate = update;
+    const writing = record === null
+        ? browser.storage.local.remove('lastError')
+        : browser.storage.local.set({ lastError: record });
+    const done = writing.then(() => {
+        if (errorUpdate === update) {
+            // Also runs if this write succeeded after the timeout. The toolbar needn't
+            // delay the next copy, and a failure to update it isn't a storage failure.
+            showFailure(record === null ? FAILURE_NONE : FAILURE_SAVED).catch(console.error);
+        } else if (errorUpdate.record !== record) {
+            writeErrorRecord(errorUpdate.record).catch(console.error);
+        }
+    });
+    await withTimeout(done, BOOKKEEPING_TIMEOUT_MS, 'Timed out updating the copy error record.');
+}
+
+/**
  * Saves a failed copy for the options page, which offers to report it, and shows it on the
  * toolbar button. Tabbard puts diagnostics into the record, never tab titles or URLs, and
  * the record stays on the device until the user opens the report link.
@@ -934,8 +1017,8 @@ async function sendToClipboardPage(text, session, attempt) {
  */
 async function recordCopyError(error) {
     const [browserName, os] = await Promise.all([
-        withTimeout(describeBrowser(), DIAGNOSTICS_TIMEOUT_MS, 'Timed out.').catch(() => navigator.userAgent),
-        withTimeout(describePlatform(), DIAGNOSTICS_TIMEOUT_MS, 'Timed out.').catch(() => 'unknown')
+        withTimeout(describeBrowser(), BOOKKEEPING_TIMEOUT_MS, 'Timed out.').catch(() => navigator.userAgent),
+        withTimeout(describePlatform(), BOOKKEEPING_TIMEOUT_MS, 'Timed out.').catch(() => 'unknown')
     ]);
     const lastError = {
         time: new Date().toISOString(),
@@ -945,18 +1028,17 @@ async function recordCopyError(error) {
         os,
         environment: ENVIRONMENT
     };
-    let next = FAILURE_SAVED;
     try {
-        await browser.storage.local.set({ lastError });
+        await writeErrorRecord(lastError);
     } catch (storageError) {
         console.error('Tabbard could not save the details of the failed copy.', storageError);
         // The options page may still have the details of an earlier failure. Without any,
         // the tooltip must not send the user there.
         const previous = await getFailure().catch(() => undefined);
-        next = previous === FAILURE_SAVED ? FAILURE_SAVED : FAILURE_UNSAVED;
+        if (errorUpdate.record === lastError) {
+            await showFailure(previous === FAILURE_SAVED ? FAILURE_SAVED : FAILURE_UNSAVED);
+        }
     }
-    // Not left to storage.onChanged, whose event may arrive after the next copy has finished.
-    await showFailure(next);
 }
 
 /**
@@ -966,12 +1048,11 @@ async function recordCopyError(error) {
  *     like the record that the options page still shows.
  */
 async function clearCopyError() {
-    if (await getFailure() === FAILURE_NONE) {
-        return;
+    if (await getFailure() !== FAILURE_NONE) {
+        await writeErrorRecord(null);
+    } else {
+        await showFailure(FAILURE_NONE); // Retry a badge that failed to clear.
     }
-    await browser.storage.local.remove('lastError');
-    // Not left to storage.onChanged, which stays silent if there was no record to remove.
-    await showFailure(FAILURE_NONE);
 }
 
 /**
