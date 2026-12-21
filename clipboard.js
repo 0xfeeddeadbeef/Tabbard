@@ -34,11 +34,10 @@ if (!globalThis.browser) {
     globalThis.browser = chrome;
 }
 
-// background.js loads this page when its own context can't write to the clipboard:
-// - as a Chrome offscreen document, without a session;
-// - as an inactive tab with `?session=<id>`, when no other clipboard method works.
-// Either way it receives the text in a message, copies it and replies with the outcome.
-const session = new URLSearchParams(location.search).get('session');
+// A message can outlive its intended document. Each offscreen document and helper
+// tab accepts only the text sent to its own session.
+const params = new URLSearchParams(location.search);
+const session = params.get('session');
 
 // A <textarea> keeps line breaks intact and can select its whole content.
 const textEl = document.querySelector('#text');
@@ -48,7 +47,7 @@ const textEl = document.querySelector('#text');
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target !== 'clipboard-page'
         || message.type !== 'copy-data-to-clipboard'
-        || (message.session ?? null) !== session) {
+        || !session || message.session !== session) {
         return;
     }
 
@@ -59,7 +58,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true; // The reply is sent asynchronously.
 });
 
-if (session) {
+if (session && !params.has('offscreen')) {
     browser.runtime.sendMessage({ target: 'background', type: 'clipboard-page-ready', session }).catch((error) => {
         // background.js gives up on this tab when its time is up, and closes it.
         console.error('Tabbard: the helper tab could not tell background.js that it is ready.', error);

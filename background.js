@@ -143,6 +143,7 @@ const helperTabIds = new Set();
 const writeBadgeText = latestWriter((text) => browser.action.setBadgeText({ text }), 'updating the badge');
 const writeActionTitle = latestWriter((title) => browser.action.setTitle({ title }), 'updating the toolbar title');
 const writeMenuTitle = latestWriter((title) => callMenus('update', MENU_ITEM_ID, { title }), 'updating the menu title');
+const writeErrorRecord = latestWriter(storeErrorRecord, 'updating the copy error record');
 
 // Listeners are registered synchronously at the top level, so that their events can start
 // the background context. The toolbar button goes first, and a missing optional API only
@@ -172,30 +173,13 @@ listen(browser.storage?.onChanged, 'storage.onChanged', (changes, areaName) => {
     if (areaName !== 'local' || !('lastError' in changes)) {
         return;
     }
-    const { oldValue, newValue } = changes.lastError;
-    const update = errorUpdate;
-    if (newValue !== undefined) {
-        // A save can take effect before its reply, even after we gave up waiting for it.
-        if (update?.record && newValue?.id === update.record.id) {
-            update.observed = true;
-            showFailure(FAILURE_SAVED).catch(console.error);
-        }
-        return;
-    }
-    // An older removal must not cancel a pending save. If the save was rejected,
-    // the options page can still dismiss the previous record.
-    const couldBeDismissal = update?.record && !update.rejected
-        ? oldValue?.id === update.record.id
-        : failure === FAILURE_SAVED || failure === undefined;
-    if (!couldBeDismissal) {
-        return;
-    }
-    const checking = checkDismissal().catch(console.error);
-    if (update) {
-        update.dismissal = checking;
-        if (update.record === null) {
-            update.observed = true;
-        }
+    // Storage can change before the call replies. Update only the display here:
+    // a removal notification cannot identify which remove() finished.
+    const saved = changes.lastError.newValue;
+    if (saved?.id && saved.id === errorUpdate?.record?.id) {
+        showFailure(FAILURE_SAVED).catch(console.error);
+    } else if (saved === undefined && errorUpdate?.record === null && !errorUpdate.rejected) {
+        showFailure(FAILURE_NONE).catch(console.error);
     }
 });
 
@@ -260,6 +244,12 @@ function handleMessage(message, sender, sendResponse) {
                 strategies: getAvailableStrategies().map((strategy) => strategy.name)
             });
             return undefined;
+        case 'dismiss-copy-error':
+            dismissCopyError(message.id).then(
+                () => sendResponse({ ok: true }),
+                (error) => sendResponse({ ok: false, error: describeError(error) })
+            );
+            return true;
         case 'copy-tabs':
             // Lets the automated browser tests copy as if the user clicked in the sender's window,
             // optionally with one specific clipboard strategy to check that each fallback works.
@@ -836,10 +826,11 @@ async function writeViaExecCommand(text) {
  * @returns {Promise<string>} Name of the method that the document used.
  */
 async function writeViaOffscreenDocument(text, attempt) {
+    const session = crypto.randomUUID();
     attempt.stage = 'opening the offscreen document';
-    await untilAborted(queueOffscreenStep(() => openOffscreenDocument(attempt.signal)), attempt.signal);
+    await untilAborted(queueOffscreenStep(() => openOffscreenDocument(session, attempt.signal)), attempt.signal);
     try {
-        return await sendToClipboardPage(text, null, attempt);
+        return await sendToClipboardPage(text, session, attempt);
     } finally {
         // Not awaited: the copy has its outcome, which a slow or failed close must not change.
         // The next attempt that needs the document waits for this step instead.
@@ -862,15 +853,16 @@ function queueOffscreenStep(step) {
 
 /**
  * Opens clipboard.html as the offscreen document. Runs as a step of queueOffscreenStep().
+ * @param {string} session
  * @param {AbortSignal} signal - Signal of the attempt that wants the document.
  * @returns {Promise<void>}
  */
-async function openOffscreenDocument(signal) {
+async function openOffscreenDocument(session, signal) {
     if (signal.aborted) {
         return; // The attempt gave up while it waited for earlier steps.
     }
     const options = {
-        url: CLIPBOARD_PAGE_PATH,
+        url: `${CLIPBOARD_PAGE_PATH}?offscreen&session=${session}`,
         reasons: [browser.offscreen.Reason?.CLIPBOARD ?? 'CLIPBOARD'],
         justification: 'Write text to the clipboard.'
     };
@@ -965,7 +957,7 @@ function waitForClipboardPage(session) {
 /**
  * Sends text to clipboard.html and waits for its reply.
  * @param {string} text
- * @param {string | null} session - Session of the helper tab, or null for the offscreen document.
+ * @param {string} session - Identifies this particular tab or offscreen document.
  * @param {Attempt} attempt
  * @returns {Promise<string>} Name of the method that the page used.
  */
@@ -985,54 +977,52 @@ async function sendToClipboardPage(text, session, attempt) {
 }
 
 /**
- * A removal notification may be older than the most recent save. A different record
- * from a late write doesn't mean the dismissed one is back.
+ * Dismiss only the report the user saw. After a restart, a rejected write or a
+ * removal that may still be pending, check which report is actually in storage.
+ * @param {string | null} id - Older reports have no ID.
+ * @returns {Promise<void>}
  */
-async function checkDismissal() {
+async function dismissCopyError(id) {
     const update = errorUpdate;
-    const { lastError } = await withTimeout(browser.storage.local.get({ lastError: null }),
-        BOOKKEEPING_TIMEOUT_MS, 'Timed out checking whether the copy error was dismissed.');
-    const replacedByOlderWrite = update?.record && !update.rejected && lastError?.id !== update.record.id;
-    if (update === errorUpdate && (lastError === null || replacedByOlderWrite)) {
-        errorUpdate = { record: null };
-        await showFailure(FAILURE_NONE);
+    let record = update?.record;
+    if (!record || update.rejected) {
+        const stored = await withTimeout(browser.storage.local.get({ lastError: null }),
+            BOOKKEEPING_TIMEOUT_MS, 'Timed out reading the copy error.');
+        record = stored.lastError;
+    }
+    if (update !== errorUpdate || (record && (record.id ?? null) !== id)) {
+        throw new Error('The copy error has changed.');
+    }
+    if (record) {
+        if (failure === FAILURE_NONE) {
+            presentation = undefined; // Storage disagrees with the cached toolbar state.
+        }
+        await writeErrorRecord(null);
     }
 }
 
 /**
- * A late save or removal must respect both later copies and dismissals in the options page.
+ * Copies and dismissals share one writer. Record the intent before touching storage so
+ * even a write that finishes before the removal notification respects the dismissal.
  * @param {object | null} record - Null to remove the record.
+ * @returns {Promise<void>}
  */
-async function writeErrorRecord(record) {
-    // If onChanged already reported the write, only its reply can be late. There's
-    // nothing to repair, even if another copy or a dismissal has superseded it.
-    const update = { record, observed: false, rejected: false };
+async function storeErrorRecord(record) {
+    const update = { record };
     errorUpdate = update;
-    const writing = record === null
-        ? browser.storage.local.remove('lastError')
-        : browser.storage.local.set({ lastError: record });
-    const done = writing.then(async () => {
-        if (errorUpdate === update) {
-            // Also runs if this write succeeded after the timeout. The toolbar needn't
-            // delay the next copy, and a failure to update it isn't a storage failure.
-            showFailure(record === null ? FAILURE_NONE : FAILURE_SAVED).catch(console.error);
-        } else if (!update.observed && errorUpdate.record !== record) {
-            // Don't replay a newer save while its dismissal is being checked. A late
-            // removal, on the other hand, can itself be the reason for that check.
-            const latest = errorUpdate;
-            if (record && latest.dismissal) {
-                await latest.dismissal;
-                if (latest !== errorUpdate && errorUpdate.record) {
-                    return; // A new save already followed the late write.
-                }
-            }
-            writeErrorRecord(errorUpdate.record).catch(console.error);
+    try {
+        if (record === null) {
+            await browser.storage.local.remove('lastError');
+        } else {
+            await browser.storage.local.set({ lastError: record });
         }
-    }, (error) => {
+    } catch (error) {
         update.rejected = true;
         throw error;
-    });
-    await withTimeout(done, BOOKKEEPING_TIMEOUT_MS, 'Timed out updating the copy error record.');
+    }
+    if (errorUpdate.record === record) {
+        showFailure(record === null ? FAILURE_NONE : FAILURE_SAVED).catch(console.error);
+    }
 }
 
 /**

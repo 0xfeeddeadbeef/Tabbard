@@ -185,12 +185,12 @@ describe('Copies finish in the order of the clicks (finding 1)', () => {
         assert.equal(world.action.title, TITLE_COPY_ALL);
     });
 
-    for (const [delay, holdWrite, holdRead] of [
+    for (const [delay, holdWrite, holdRemoval] of [
         ['reply', false, false],
-        ['write before the storage snapshot', true, true],
-        ['write after the storage snapshot', true, false]
+        ['write before removal', true, true],
+        ['write after removal', true, false]
     ]) {
-        test(`a late save ${delay} cannot undo a dismissal while it is being checked`, async () => {
+        test(`a late save ${delay} cannot undo a dismissal in progress`, async () => {
             const { world, main } = createWorld();
             const page = world.openOptionsPage(main.id);
             const saving = world.hold('storage.local.set', { before: holdWrite });
@@ -202,11 +202,11 @@ describe('Copies finish in the order of the clicks (finding 1)', () => {
             await settle();
             assert.equal(world.storage.lastError.message, 'Second failure.');
 
-            const checking = world.hold('storage.local.get', { before: holdRead });
+            const removing = world.hold('storage.local.remove', { before: holdRemoval });
             page.click('problem-dismiss');
-            await checking.called;
+            await removing.called;
             await saving.release();
-            await checking.release();
+            await removing.release();
 
             assert.equal(world.storage.lastError, undefined);
             assert.equal(page.element('problem').hidden, true);
@@ -233,6 +233,91 @@ describe('Copies finish in the order of the clicks (finding 1)', () => {
         assert.equal(world.storage.lastError.message, 'Second failure.');
         assert.equal(page.element('problem').hidden, false);
         assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+    });
+
+    test('a late dismissal request only applies to the report the user saw', async () => {
+        const { world, main } = createWorld();
+        const page = world.openOptionsPage(main.id);
+        world.fail('windows.getAll', 'First failure.');
+        await page.copy();
+        const dismiss = world.hold('options.runtime.sendMessage', { before: true });
+        page.click('problem-dismiss');
+        await dismiss.called;
+        world.fail('windows.getAll', 'Second failure.');
+        await page.copy();
+        await dismiss.release();
+
+        assert.equal(world.storage.lastError.message, 'Second failure.');
+        assert.match(page.element('problem-details').textContent, /Second failure/);
+        assert.match(page.element('status').textContent, /copy error has changed/);
+        assert.equal(world.action.badgeText, '!');
+    });
+
+    test('a late write before the dismissal notification cannot restore the dismissed report', async () => {
+        const { world, main } = createWorld({ storageEventsAfterReply: true });
+        const page = world.openOptionsPage(main.id);
+        const first = world.hold('storage.local.set', { before: true });
+        world.fail('windows.getAll', 'First failure.');
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(2_000);
+        world.fail('windows.getAll', 'Second failure.');
+        await page.copy();
+        await settle();
+        assert.match(page.element('problem-details').textContent, /Second failure/);
+
+        const removing = world.hold('storage.local.remove');
+        page.click('problem-dismiss');
+        await removing.called;
+        assert.equal(world.storage.lastError, undefined);
+        assert.equal(page.element('problem').hidden, false, 'The removal notification has not arrived yet.');
+        await first.release();
+        await removing.release();
+
+        assert.equal(world.storage.lastError, undefined);
+        assert.equal(page.element('problem').hidden, true);
+        assert.equal(world.action.badgeText, '');
+        assert.equal(world.action.title, TITLE_COPY_ALL);
+    });
+
+    test('the first of two stalled removals cannot acknowledge the second one', async () => {
+        const { world, main } = createWorld({}, (browser) => {
+            browser.storage.lastError = EARLIER_FAILURE;
+        });
+        const first = world.hold('storage.local.remove', { before: true });
+        const second = world.hold('storage.local.remove', { before: true });
+        world.clickAction(main.tabs[0]);
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(4_000);
+        await second.called;
+        await first.release();
+
+        world.fail('windows.getAll', 'New failure.');
+        world.clickAction(main.tabs[0]);
+        await settle();
+        const report = world.storage.lastError;
+        assert.equal(report.message, 'New failure.');
+        await second.release();
+
+        assert.deepEqual(world.storage.lastError, report);
+        assert.equal(world.action.badgeText, '!');
+        assert.equal(world.action.title, TITLE_COPY_ALL + HINT_SAVED);
+    });
+
+    test('Dismiss can retry a removal that timed out without clearing the report', async () => {
+        const { world, main } = createWorld({}, (browser) => {
+            browser.storage.lastError = EARLIER_FAILURE;
+        });
+        const page = world.openOptionsPage(main.id);
+        world.hold('storage.local.remove', { before: true });
+        world.clickAction(main.tabs[0]);
+        await world.clock.advance(2_000);
+        assert.equal(page.element('problem').hidden, false);
+
+        page.click('problem-dismiss');
+        await settle();
+        assert.equal(world.storage.lastError, undefined);
+        assert.equal(page.element('problem').hidden, true);
+        assert.equal(world.action.badgeText, '');
     });
 
     test('a stalled removal cannot erase the failure of the next copy', async () => {
@@ -392,6 +477,30 @@ describe('A clipboard method that ran out of time does nothing afterwards (findi
         await settle();
         await delivery.release();
         assert.deepEqual(texts(world), [everything, textOf(world, selection)]);
+    });
+
+    test('a replacement offscreen document ignores text sent to its predecessor', async () => {
+        const { world, main } = createWorld();
+        const page = world.openOptionsPage(main.id, { script: false });
+        const delivery = world.hold('runtime.sendMessage', { before: true });
+        const first = page.copy('offscreen-document');
+        await world.clock.advance(25_000);
+        assert.equal((await first).ok, false);
+        assert.equal(world.offscreen.document, null);
+
+        const selection = main.tabs.slice(0, 2);
+        world.highlight(main.id, selection);
+        const reply = world.hold('runtime.sendMessage');
+        const second = page.copy('offscreen-document');
+        await reply.called;
+        await settle();
+        assert.ok(world.offscreen.document);
+        assert.equal(world.clipboard.text, textOf(world, selection));
+
+        await delivery.release();
+        await reply.release();
+        assert.equal((await second).ok, true);
+        assert.deepEqual(texts(world), [textOf(world, selection)]);
     });
 
     test('an answer that comes too late changes nothing, and the fallback says what is uncertain', async () => {

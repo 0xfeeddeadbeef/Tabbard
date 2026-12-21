@@ -906,11 +906,11 @@ export class FakeBrowser {
         }
         api.offscreen = {
             Reason: { CLIPBOARD: 'CLIPBOARD' },
-            createDocument: () => call('offscreen.createDocument', () => {
+            createDocument: ({ url }) => call('offscreen.createDocument', () => {
                 if (this.offscreen.document) {
                     throw new Error('Only a single offscreen document may be created.');
                 }
-                this.offscreen.document = this.#openClipboardPage('');
+                this.offscreen.document = this.#openClipboardPage(new URL(url, EXTENSION_URL).search);
                 this.offscreen.created += 1;
             }),
             closeDocument: () => call('offscreen.closeDocument', () => {
