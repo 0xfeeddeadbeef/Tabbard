@@ -1,6 +1,6 @@
 {
   "name": "tabbard",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "description": "The dead simple browser extension for copying all open tab URLs to clipboard.",
   "homepage": "https://github.com/0xfeeddeadbeef/Tabbard",
@@ -18,7 +18,9 @@
     "lint": "eslint .",
     "lint:extension": "web-ext lint",
     "package": "web-ext build",
-    "test:e2e": "node test/e2e.mjs"
+    "test": "node --test \"test/unit/*.test.mjs\"",
+    "test:e2e": "node test/e2e.mjs",
+    "test:package": "node --test test/package.test.mjs"
   },
   "engines": {
     "node": "^22.13.0 || >=24"
@@ -29,7 +31,7 @@
     "eslint": "^10.16.0",
     "globals": "^17.15.0",
     "puppeteer-core": "^26.0.0",
-    "web-ext": "^10.9.0"
+    "web-ext": "^10.10.0"
   },
   "webExt": {
     "artifactsDir": "dist",
