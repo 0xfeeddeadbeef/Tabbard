@@ -9,24 +9,35 @@ on:
   schedule:
     - cron: '17 5 * * 1' # Mondays at 05:17 UTC
   workflow_dispatch:
+  # Everything that goes into the extension package, and everything that lints or tests it.
   push:
     branches: [master]
     paths:
       - '*.js'
       - '*.html'
       - 'manifest.json'
+      - 'assets/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES.txt'
       - 'package.json'
       - 'package-lock.json'
+      - 'eslint.config.mjs'
       - 'test/**'
+      - '.github/scripts/**'
       - '.github/workflows/browser-canary.yml'
   pull_request:
     paths:
       - '*.js'
       - '*.html'
       - 'manifest.json'
+      - 'assets/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES.txt'
       - 'package.json'
       - 'package-lock.json'
+      - 'eslint.config.mjs'
       - 'test/**'
+      - '.github/scripts/**'
       - '.github/workflows/browser-canary.yml'
 
 permissions:
@@ -38,7 +49,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint
+    name: Lint and unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,6 +60,9 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run lint:extension
+      - run: npm test
+      - name: Check the contents of the extension package
+        run: npm run test:package
 
   e2e:
     name: ${{ matrix.browser }} ${{ matrix.channel }}
@@ -73,7 +87,8 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Use the latest Puppeteer on scheduled runs
-        # An outdated Puppeteer may not be able to drive next month's browsers.
+        # An outdated Puppeteer may not be able to drive next month's browsers. The canary
+        # prints the versions that it ran with, so that a failure can be repeated with them.
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: npm install --no-save puppeteer-core@latest @puppeteer/browsers@latest
       - name: Install a virtual display and a clipboard tool
@@ -82,9 +97,25 @@ jobs:
         # Ubuntu 23.10+ restricts the unprivileged user namespaces that the Chrome sandbox needs.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the canary
-        run: >-
-          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24"
-          npm run test:e2e -- --browser ${{ matrix.browser }} --channel ${{ matrix.channel }}
+        id: canary
+        # The canary exits with 1 if Tabbard failed a check, and with 3 if the browser could
+        # not be started or Tabbard could not be loaded into it. The next two steps fail the
+        # job under a name that tells these apart, for the list of failed steps in the report.
+        run: |
+          status=0
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" \
+            npm run test:e2e -- --browser ${{ matrix.browser }} --channel ${{ matrix.channel }} || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Browser or driver setup failed
+        if: steps.canary.outputs.status == '3'
+        run: |
+          echo "::error::The test could not start the browser or load Tabbard into it, which says nothing about Tabbard. See the step 'Run the canary'."
+          exit 1
+      - name: Extension checks failed
+        if: steps.canary.outputs.status != '0' && steps.canary.outputs.status != '3'
+        run: |
+          echo "::error::Tabbard failed checks in this browser. See the job summary and the step 'Run the canary'."
+          exit 1
 
   report:
     name: Report
@@ -96,6 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -105,6 +137,7 @@ jobs:
       LINT_RESULT: ${{ needs.lint.result }}
       E2E_RESULT: ${{ needs.e2e.result }}
     steps:
+      - uses: actions/checkout@v7
       - name: Open, update or close the canary issue
         run: |
           set -euo pipefail
@@ -114,8 +147,12 @@ jobs:
           fi
 
           label=browser-canary
+          title='Browser canary: Tabbard has problems in some browser versions'
           gh label create "$label" --color d93f0b --description "Weekly browser compatibility tests" --force
-          issue=$(gh issue list --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')
+          # The label alone doesn't tell which issue is the canary's: anyone can put it on an
+          # issue of their own. The script only accepts an issue that this workflow opened.
+          issue=$(gh issue list --label "$label" --state open --limit 100 --json number,title,author \
+            | node .github/scripts/find-canary-issue.mjs "$title")
 
           if [ "$LINT_RESULT" = success ] && [ "$E2E_RESULT" = success ]; then
             if [ -n "$issue" ]; then
@@ -124,24 +161,29 @@ jobs:
             exit 0
           fi
 
-          failed=$(gh run view "$RUN_ID" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | "- \(.name)"')
+          failed=$(gh run view "$RUN_ID" --json jobs --jq '
+            .jobs[] | select(.conclusion == "failure")
+            | ([.steps[]? | select(.conclusion == "failure") | .name] | join(", ")) as $steps
+            | "- \(.name)" + (if $steps == "" then "" else ": \($steps)" end)')
           failed=${failed:-- See the run.}
           body=$(cat <<EOF
           The browser canary failed: $RUN_URL
 
-          Failed jobs:
+          Failed jobs, each with the step that failed:
           $failed
 
-          Each job's summary lists the failed checks with details. A failure in a beta, canary or nightly browser leaves time to react before that version reaches users. A failed "Uses the primary clipboard method" or "Background runs in the expected environment" check means that Tabbard still works through a fallback, but the browser changed.
+          In a browser's job, "Extension checks failed" means that Tabbard misbehaved in that browser, and the job's summary lists the failed checks with details. A failed "Uses the primary clipboard method", "Offers the expected clipboard methods" or "Background runs in the expected environment" check means that Tabbard still works through a fallback, but the browser changed.
 
-          This issue closes automatically when all checks pass again.
+          Any other failed step of a browser's job, such as "Browser or driver setup failed", means that the test could not run there, for example because the browser could not be downloaded or the driver is too old for it. That is not a sign that copying broke. The job's summary names the browser build and the driver versions.
+
+          A failure in a beta, canary or nightly browser leaves time to react before that version reaches users. This issue closes automatically when all checks pass again.
           EOF
           )
 
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$body"
           else
-            gh issue create --title "Browser canary: Tabbard has problems in some browser versions" --label "$label" --body "$body"
+            gh issue create --title "$title" --label "$label" --body "$body"
           fi
 
       - name: Keep the schedule alive
