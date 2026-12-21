@@ -30,6 +30,12 @@
             overflow-wrap: anywhere;
         }
 
+        #status {
+            padding: 0.5em 1em;
+            border: 1px solid #d93025;
+            border-radius: 6px;
+        }
+
         .note {
             font-size: 0.9em;
             opacity: 0.8;
@@ -40,6 +46,8 @@
     <!-- The checkboxes stay disabled until options.js has loaded the saved settings. -->
     <label><input type="checkbox" id="dontcopytitles" disabled> Do not copy site titles</label>
     <label><input type="checkbox" id="copyonlycurrentwindow" disabled> Copy only currently focused window tabs</label>
+    <!-- Says when the settings could not be loaded or saved. -->
+    <p id="status" role="alert" hidden></p>
 
     <section id="problem" hidden>
         <h2>The last copy failed</h2>
@@ -52,7 +60,7 @@
             <summary>Technical details</summary>
             <pre id="problem-details"></pre>
         </details>
-        <p class="note">The report contains only these technical details, never your tabs' titles or addresses. Nothing is sent until you submit the issue on GitHub yourself.</p>
+        <p class="note">Opening the report link sends these technical details to GitHub to fill in the form. The issue is published only if you submit it. Tabbard doesn't add your tabs' titles or addresses to the details, but they include the browser's error messages word for word, so have a look at them first.</p>
     </section>
 
     <script src="options.js"></script>

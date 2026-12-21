@@ -30,13 +30,19 @@ if (!globalThis.browser) {
 // Keep in sync with DEFAULT_OPTIONS in background.js.
 const DEFAULT_OPTIONS = { dontCopyTitles: false, copyOnlyCurrentWindow: false };
 const REPORT_URL = 'https://github.com/0xfeeddeadbeef/Tabbard/issues/new';
-// Keeps the pre-filled issue URL well below the length that browsers and GitHub accept.
-const MAX_REPORT_DETAILS_LENGTH = 4000;
+// Longest address of a pre-filled issue. GitHub may answer a longer one with "414 URI Too
+// Long". It doesn't say where its limit is, so this stays well below the 8 KB that web
+// servers commonly accept.
+const MAX_REPORT_URL_LENGTH = 6000;
+const MAX_REPORT_TITLE_LENGTH = 120;
+const SHORTENED_MARK = '\n[Shortened. The Tabbard options page shows the complete details.]';
 
 const checkboxes = {
     dontCopyTitles: document.querySelector('#dontcopytitles'),
     copyOnlyCurrentWindow: document.querySelector('#copyonlycurrentwindow')
 };
+
+const statusEl = document.querySelector('#status');
 
 const problem = {
     section: document.querySelector('#problem'),
@@ -46,6 +52,12 @@ const problem = {
     details: document.querySelector('#problem-details')
 };
 
+// What storage holds for each option, as far as this page knows.
+const saved = { ...DEFAULT_OPTIONS };
+// Counts the user's changes to each option, so that a failed save knows whether a newer
+// change has replaced it.
+const edits = { dontCopyTitles: 0, copyOnlyCurrentWindow: 0 };
+
 /**
  * Shows the saved options and the last copy failure, then lets the user change them. The
  * checkboxes are enabled only after loading, so that the loaded values can't overwrite a
@@ -53,12 +65,21 @@ const problem = {
  * @returns {Promise<void>}
  */
 async function restoreOptions() {
-    const stored = await browser.storage.local.get({ ...DEFAULT_OPTIONS, lastError: null });
+    let stored;
+    try {
+        stored = await browser.storage.local.get({ ...DEFAULT_OPTIONS, lastError: null });
+    } catch (error) {
+        console.error(error);
+        // The checkboxes stay disabled, because they would show settings that may not be in use.
+        showStatus(`Tabbard could not load its settings, so they can't be changed now. Close this page and open it again. (${describe(error)})`);
+        return;
+    }
 
     for (const [key, checkbox] of Object.entries(checkboxes)) {
-        checkbox.checked = Boolean(stored[key]);
+        saved[key] = Boolean(stored[key]);
+        checkbox.checked = saved[key];
         checkbox.addEventListener('change', () => {
-            browser.storage.local.set({ [key]: checkbox.checked }).catch(console.error);
+            saveOption(key, checkbox).catch(console.error);
         });
         checkbox.disabled = false;
     }
@@ -66,7 +87,10 @@ async function restoreOptions() {
     showProblem(stored.lastError);
     problem.dismiss.addEventListener('click', () => {
         // background.js reacts to the removal and clears the toolbar button badge.
-        browser.storage.local.remove('lastError').catch(console.error);
+        browser.storage.local.remove('lastError').then(() => showStatus(''), (error) => {
+            console.error(error);
+            showStatus(`Tabbard could not dismiss the problem. Try again. (${describe(error)})`);
+        });
     });
 
     // Stay current when another options page changes a setting or a copy fails meanwhile.
@@ -76,13 +100,65 @@ async function restoreOptions() {
         }
         for (const [key, checkbox] of Object.entries(checkboxes)) {
             if (key in changes) {
-                checkbox.checked = Boolean(changes[key].newValue ?? DEFAULT_OPTIONS[key]);
+                saved[key] = Boolean(changes[key].newValue ?? DEFAULT_OPTIONS[key]);
+                checkbox.checked = saved[key];
             }
         }
         if ('lastError' in changes) {
             showProblem(changes.lastError.newValue ?? null);
         }
     });
+}
+
+/**
+ * Saves an option that the user changed. If that fails, the checkbox goes back to what
+ * storage holds, which is what the next copy uses, and the page says so.
+ * @param {string} key
+ * @param {HTMLInputElement} checkbox
+ * @returns {Promise<void>}
+ */
+async function saveOption(key, checkbox) {
+    edits[key] += 1;
+    const edit = edits[key];
+    const value = checkbox.checked;
+    try {
+        await browser.storage.local.set({ [key]: value });
+    } catch (error) {
+        console.error(error);
+        if (edit !== edits[key]) {
+            return; // The user has changed the option again, and that change decides now.
+        }
+        // Not simply the value from before the click: another options page may have changed it.
+        const stored = await browser.storage.local.get({ [key]: DEFAULT_OPTIONS[key] }).catch(() => ({ [key]: saved[key] }));
+        if (edit !== edits[key]) {
+            return;
+        }
+        saved[key] = Boolean(stored[key]);
+        checkbox.checked = saved[key];
+        showStatus(`Tabbard could not save that setting. The checkbox shows the setting that is in use. (${describe(error)})`);
+        return;
+    }
+    saved[key] = value;
+    if (edit === edits[key]) {
+        showStatus('');
+    }
+}
+
+/**
+ * Shows a message about a problem with the options themselves, or hides it.
+ * @param {string} text - Empty to hide the message.
+ */
+function showStatus(text) {
+    statusEl.textContent = text;
+    statusEl.hidden = !text;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
+function describe(error) {
+    return typeof error?.message === 'string' ? error.message : String(error);
 }
 
 /**
@@ -121,28 +197,53 @@ function formatDetails(lastError) {
 }
 
 /**
+ * Builds the address of a new GitHub issue, pre-filled with the diagnostics. Opening it
+ * sends everything in it to GitHub: the title, which is the first line of the error message,
+ * and the body with `details`, shortened until the address fits MAX_REPORT_URL_LENGTH.
  * @param {object} lastError
  * @param {string} details
- * @returns {string} URL of a new GitHub issue, pre-filled with the diagnostics.
+ * @returns {string}
  */
 function buildReportUrl(lastError, details) {
     const firstLine = String(lastError.message).split('\n')[0];
-    const body = [
-        '### What happened?',
-        '',
-        '<!-- For example: I clicked the Tabbard toolbar button and nothing was copied. -->',
-        '',
-        '### Details from Tabbard',
-        '',
-        '```text',
-        details.slice(0, MAX_REPORT_DETAILS_LENGTH),
-        '```'
-    ].join('\n');
+    // By characters, so that a cut never leaves half of a surrogate pair behind.
+    const title = Array.from(`Copying failed: ${firstLine}`).slice(0, MAX_REPORT_TITLE_LENGTH).join('');
+    const characters = Array.from(details);
 
-    const url = new URL(REPORT_URL);
-    url.searchParams.set('title', `Copying failed: ${firstLine}`.slice(0, 120));
-    url.searchParams.set('body', body);
-    return url.href;
+    const build = (count) => {
+        const body = [
+            '### What happened?',
+            '',
+            '<!-- For example: I clicked the Tabbard toolbar button and nothing was copied. -->',
+            '',
+            '### Details from Tabbard',
+            '',
+            '```text',
+            count < characters.length ? characters.slice(0, count).join('') + SHORTENED_MARK : details,
+            '```'
+        ].join('\n');
+        const url = new URL(REPORT_URL);
+        url.searchParams.set('title', title);
+        url.searchParams.set('body', body);
+        return url.href;
+    };
+
+    // Encoding makes a character up to twelve times as long, so only the finished address
+    // can be measured. It grows with every character, so a binary search finds the most that fit.
+    let fitting = characters.length;
+    if (build(fitting).length > MAX_REPORT_URL_LENGTH) {
+        fitting = 0;
+        let tooMany = characters.length;
+        while (tooMany - fitting > 1) {
+            const middle = Math.floor((fitting + tooMany) / 2);
+            if (build(middle).length > MAX_REPORT_URL_LENGTH) {
+                tooMany = middle;
+            } else {
+                fitting = middle;
+            }
+        }
+    }
+    return build(fitting);
 }
 
 restoreOptions().catch(console.error);
