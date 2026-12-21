@@ -24,6 +24,7 @@ SOFTWARE.
 Derived from the "cookbook.offscreen-clipboard-write" sample, Copyright 2023 Google LLC,
 licensed under the Apache License, Version 2.0:
 https://github.com/GoogleChrome/chrome-extensions-samples/tree/main/functional-samples/cookbook.offscreen-clipboard-write
+This file has been changed from that sample. THIRD-PARTY-NOTICES.txt has a copy of the license.
 */
 
 'use strict';
@@ -59,8 +60,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 if (session) {
-    browser.runtime.sendMessage({ target: 'background', type: 'clipboard-page-ready', session }).catch(() => {
-        // Nothing to do: background.js times out and closes this tab.
+    browser.runtime.sendMessage({ target: 'background', type: 'clipboard-page-ready', session }).catch((error) => {
+        // background.js gives up on this tab when its time is up, and closes it.
+        console.error('Tabbard: the helper tab could not tell background.js that it is ready.', error);
     });
 }
 
